@@ -1,14 +1,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <defs>
-    <linearGradient id="g" x1="44" y1="24" x2="468" y2="490" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#ff5e8a"/>
-      <stop offset=".5" stop-color="#9b5cff"/>
-      <stop offset="1" stop-color="#3ed6ff"/>
+    <linearGradient id="bg" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#161a26"/>
+      <stop offset="1" stop-color="#080a0f"/>
+    </linearGradient>
+    <linearGradient id="arc" x1="88" y1="64" x2="424" y2="448" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fbbf24"/>
+      <stop offset="0.55" stop-color="#f59e0b"/>
+      <stop offset="1" stop-color="#22d3ee"/>
     </linearGradient>
   </defs>
-  <rect width="512" height="512" rx="128" fill="#090d1d"/>
-  <circle cx="256" cy="256" r="164" fill="none" stroke="#202945" stroke-width="38"/>
-  <circle cx="256" cy="256" r="164" fill="none" stroke="url(#g)" stroke-width="38" stroke-linecap="round" stroke-dasharray="800 240" transform="rotate(-90 256 256)"/>
-  <path fill="#fff" d="M235 153h42v92l64 38-21 35-85-51z"/>
-  <circle cx="256" cy="256" r="18" fill="#fff"/>
+  <rect width="512" height="512" rx="120" fill="url(#bg)"/>
+  <rect x="8" y="8" width="496" height="496" rx="112" fill="none" stroke="#ffffff" stroke-opacity="0.1" stroke-width="4"/>
+  <circle cx="256" cy="256" r="176" fill="none" stroke="#ffffff" stroke-opacity="0.06" stroke-width="10"/>
+  <circle cx="256" cy="256" r="150" fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="30"/>
+  <circle cx="256" cy="256" r="150" fill="none" stroke="url(#arc)" stroke-width="30" stroke-linecap="round" stroke-dasharray="710 260" transform="rotate(-90 256 256)"/>
+  <path fill="#f8fafc" d="M240 156h32v94l58 34-16 28-74-44z"/>
+  <circle cx="256" cy="256" r="16" fill="#fbbf24"/>
 </svg>

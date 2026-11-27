@@ -373,6 +373,128 @@
         state.session = origSession;
       }
     })());
+
+    assert('getWkfAdvantageText() detecta descalificación mutua por Hansoku simultáneo', (() => {
+      const state = target.api.getState();
+      const origPrefs = state.preferences;
+      try {
+        state.preferences.dualScore = true;
+        const msg = utils.getWkfAdvantageText({ score: 4, scoreAo: 4, penaltyAka: 5, penaltyAo: 5 });
+        return msg === 'Descalificación mutua · Hansoku';
+      } finally {
+        state.preferences = origPrefs;
+      }
+    })());
+
+    assert('Modo focus con 00:00 devuelve durationMs 0 para impedir inicio sin duración válida', (() => {
+      const plan = utils.getPlan('focus', { focus: { minutes: 0, seconds: 0 } });
+      return plan.durationMs === 0;
+    })());
+
+    assert('adjustRemainingTime(-15s) desde 18s deja 3s restantes y suprime alerta de 10s', (() => {
+      const state = target.api.getState();
+      const origSession = state.session;
+      try {
+        state.session = {
+          running: false,
+          paused: true,
+          phase: 'work',
+          round: 1,
+          durationMs: 30000,
+          remainingMs: 18000,
+          cueFlags: {},
+          alertSchedule: [],
+          alertIndex: 0,
+          plan: { mode: 'tabata', rounds: 1, durationMs: 30000, workMs: 30000, restMs: 0 }
+        };
+        target.api.actions.adjustRemainingTime(-15000);
+        const s = state.session;
+        return s.remainingMs === 3000 && s.cueFlags.tenSeconds === true;
+      } finally {
+        state.session = origSession;
+      }
+    })());
+
+    assert('Política cooldown consistente: sesión en fase cooldown fija su duración planificada', (() => {
+      const state = target.api.getState();
+      const origSession = state.session;
+      const origPrefs = state.preferences;
+      try {
+        state.preferences.cooldownSeconds = 60;
+        state.session = {
+          running: false,
+          paused: true,
+          phase: 'cooldown',
+          round: 3,
+          durationMs: 60000,
+          remainingMs: 40000,
+          plan: { mode: 'tabata', rounds: 3, durationMs: 80000, workMs: 20000, restMs: 10000 }
+        };
+        const durBefore = utils.getSessionTotalDuration(state.session);
+        // User changes preference while paused in cooldown
+        state.preferences.cooldownSeconds = 0;
+        const durAfter = utils.getSessionTotalDuration(state.session);
+        return durBefore === 140000 && durAfter === 140000;
+      } finally {
+        state.session = origSession;
+        state.preferences = origPrefs;
+      }
+    })());
+
+    assert('Reloj monotónico: saltos de reloj del sistema (Date.now / NTP) no producen deriva en sesión activa', (() => {
+      const state = target.api.getState();
+      const origSession = state.session;
+      const origPrefs = { ...state.preferences };
+      const clock = target.api.clock.setFakeClock(1700000000000, 10000);
+      try {
+        state.preferences.preparation = false;
+        state.preferences.cooldownSeconds = 0;
+        target.api.actions.setMode('tabata');
+        target.api.actions.updateSetting('tabata.work', 30);
+        target.api.actions.updateSetting('tabata.rest', 10);
+        target.api.actions.updateSetting('tabata.rounds', 2);
+        target.api.actions.startOrResume();
+
+        clock.advance(10000);
+        target.api.actions.tick();
+        const after10s = state.session.remainingMs;
+
+        // Jump wall clock +45 minutes forward while monotonic clock advances 5s
+        clock.advanceWallOnly(2700000);
+        clock.advance(5000);
+        target.api.actions.tick();
+        const after15s = state.session.remainingMs;
+
+        return after10s === 20000 && after15s === 15000;
+      } finally {
+        target.api.actions.resetSession();
+        target.api.clock.restoreClock();
+        state.session = origSession;
+        Object.assign(state.preferences, origPrefs);
+      }
+    })());
+
+    assert('Recuperación diferencia sesión activa (proyecta tiempo transcurrido) de sesión pausada (conserva tiempo)', (() => {
+      const { sanitizeRecoverySnapshot, projectRunningSnapshot } = target.api.engine;
+      const t0 = 5000000;
+      const activeSnap = sanitizeRecoverySnapshot({
+        savedAt: t0,
+        wasRunning: true,
+        cooldownSeconds: 0,
+        plan: { mode: 'tabata', durationMs: 80000, workMs: 20000, restMs: 10000, rounds: 3 },
+        phase: 'work',
+        round: 1,
+        durationMs: 20000,
+        remainingMs: 12000,
+        elapsedMs: 0
+      }, t0 + 17000);
+      const proj = projectRunningSnapshot(activeSnap, t0 + 17000);
+      return proj.completed === false && proj.phase === 'rest' && proj.round === 1 && proj.remainingMs === 5000 && proj.elapsedMs === 20000;
+    })());
+
+    assert('sw.js protege index.html con isAppEntryPathname frente a páginas secundarias',
+      (await fetch('sw.js', { cache: 'no-store' }).then(r => r.text())).includes('isAppEntryPathname')
+    );
   } else {
     assert('Motor TimerRound accesible en vista de prueba', false, 'No se encontró window.TimerRound');
   }

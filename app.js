@@ -170,17 +170,131 @@
     return Math.round(met * safeWeight * (minutes / 60) * 10) / 10;
   }
 
+  const rootGlobal = typeof window !== 'undefined' ? window : globalThis;
+  const hasDom = typeof document !== 'undefined';
+  const nativeDateNow = Date.now;
+
+  const VALID_PHASE_TRANSITIONS = Object.freeze({
+    idle: Object.freeze(['prep', 'work']),
+    prep: Object.freeze(['work', 'idle']),
+    work: Object.freeze(['rest', 'work', 'cooldown', 'finished', 'idle']),
+    rest: Object.freeze(['work', 'idle']),
+    cooldown: Object.freeze(['finished', 'idle']),
+    finished: Object.freeze(['prep', 'work', 'idle'])
+  });
+
+  function isValidPhaseTransition(fromPhase, toPhase) {
+    const allowed = VALID_PHASE_TRANSITIONS[fromPhase];
+    return Boolean(allowed && allowed.includes(toPhase));
+  }
+
+  let customClock = null;
+  let hiddenClockAnchor = null;
+
+  function wallNow() {
+    if (customClock && typeof customClock.wallNow === 'function') {
+      return customClock.wallNow();
+    }
+    return Date.now();
+  }
+
+  function monoNow() {
+    if (customClock && typeof customClock.monoNow === 'function') {
+      return customClock.monoNow();
+    }
+    if (Date.now !== nativeDateNow) {
+      return Date.now();
+    }
+    return (typeof performance !== 'undefined' && typeof performance.now === 'function')
+      ? performance.now()
+      : Date.now();
+  }
+
+  function isUsingMonotonicDeadline(s) {
+    if (!s || typeof s.monoEndAt !== 'number' || s.monoEndAt <= 0) return false;
+    if (!customClock && Date.now !== nativeDateNow) return false;
+    return true;
+  }
+
+  function getSessionNow(s) {
+    return isUsingMonotonicDeadline(s) ? monoNow() : wallNow();
+  }
+
+  function getSessionDeadline(s) {
+    return isUsingMonotonicDeadline(s) ? s.monoEndAt : s.endAt;
+  }
+
+  function setSessionDeadlines(s, durationMs, refMono = monoNow(), refWall = wallNow(), useMono = true) {
+    s.phaseStartedAt = refWall;
+    s.endAt = refWall + durationMs;
+    if (useMono && typeof refMono === 'number') {
+      s.monoStartedAt = refMono;
+      s.monoEndAt = refMono + durationMs;
+    } else {
+      s.monoStartedAt = 0;
+      s.monoEndAt = 0;
+    }
+  }
+
+  function getLiveRemainingMs(s) {
+    if (!s) return 0;
+    if (!s.running) return Math.max(0, s.remainingMs || 0);
+    return Math.max(0, getSessionDeadline(s) - getSessionNow(s));
+  }
+
+  function setFakeClock(initialWallMs = 1000000, initialMonoMs = 100000) {
+    let w = initialWallMs;
+    let m = initialMonoMs;
+    customClock = {
+      wallNow: () => w,
+      monoNow: () => m,
+      advance(deltaMs) {
+        w += deltaMs;
+        m += deltaMs;
+      },
+      advanceWallOnly(deltaMs) {
+        w += deltaMs;
+      },
+      advanceDeepSleep(deltaMs, monoAdvanceMs = 0) {
+        w += deltaMs;
+        m += monoAdvanceMs;
+      },
+      setWall(nextWall) { w = nextWall; },
+      setMono(nextMono) { m = nextMono; }
+    };
+    return customClock;
+  }
+
+  function restoreClock() {
+    customClock = null;
+    hiddenClockAnchor = null;
+  }
+
   const feedbackTimers = new Set();
   const activeOscillators = new Set();
-  let app = document.getElementById('app');
+  let app = hasDom ? document.getElementById('app') : null;
+  let sessionEpoch = 0;
+  let feedbackEpoch = 0;
   let animationFrame = 0;
+  let backupTickTimer = 0;
   let wakeLock = null;
+  let wakeLockRequestPending = false;
   let audioContext = null;
   let audioUnlocked = false;
+  let activeUtterance = null;
+  let activeUtteranceStartedAt = 0;
+  let preferredSpanishVoice = null;
+  let voicesListenerBound = false;
+  let speechUnlocked = false;
+  let lastSpokenMessage = '';
+  let lastSpokenTimestamp = -Infinity;
   let toastTimer = 0;
   let alertFlashTimer = 0;
   let phaseTransitionTimer = 0;
+  let pipFiredTimer = 0;
+  let adjustShakeTimer = 0;
   let persistDebounceTimer = 0;
+  let pendingSwUpdateToast = false;
   let lastFocusedElement = null;
   let globalListenersBound = false;
   let previousCallout = '';
@@ -485,6 +599,7 @@
 
   function loadStoredData() {
     try {
+      if (typeof localStorage === 'undefined') return sanitizeStoredData({});
       const raw = JSON.parse(localStorage.getItem(STORAGE_KEY));
       if (raw && typeof raw === 'object') return sanitizeStoredData(raw);
 
@@ -551,7 +666,7 @@
       confirmClearHistory: false,
       routineNameDraft: '',
       customCalloutDraft: '',
-      installAvailable: Boolean(window.deferredInstallPrompt),
+      installAvailable: Boolean(rootGlobal.deferredInstallPrompt),
       alertFlash: false,
       lastCallout: '',
       toast: { visible: false, message: '', kind: 'success' },
@@ -579,7 +694,7 @@
       return { mode, durationMs: workMs * rounds, workMs, restMs: 0, rounds, alerts: 0 };
     }
     if (mode === 'focus') {
-      const durationMs = Math.max(1000, (focus.minutes * 60 + focus.seconds) * 1000);
+      const durationMs = Math.max(0, (focus.minutes * 60 + focus.seconds) * 1000);
       return { mode, durationMs, workMs: durationMs, restMs: 0, rounds: 1, alerts: 0 };
     }
     const workMs = random.minutes * 60000;
@@ -601,9 +716,11 @@
   }
 
   function createIdleSession(mode = state.activeMode) {
+    sessionEpoch += 1;
     const plan = getPlan(mode);
     const initialDisplayMs = plan.rounds > 1 ? plan.workMs : plan.durationMs;
     return {
+      sessionId: sessionEpoch,
       running: false,
       paused: false,
       phase: 'idle',
@@ -620,6 +737,8 @@
       remainingMs: initialDisplayMs,
       phaseStartedAt: 0,
       endAt: 0,
+      monoStartedAt: 0,
+      monoEndAt: 0,
       startedAt: 0,
       alertsFired: 0,
       alertSchedule: [],
@@ -636,10 +755,12 @@
 
   function getSessionTotalDuration(s = state.session) {
     if (!s || !s.plan) return 0;
-    const cooldownMs = (state.preferences.cooldownSeconds || 0) * 1000;
     if (s.phase === 'finished' && s.effectiveDurationMs > 0) {
       return s.effectiveDurationMs;
     }
+    const cooldownMs = s.phase === 'cooldown'
+      ? s.durationMs
+      : ((state.preferences.cooldownSeconds || 0) * 1000);
     return Math.max(1000, s.plan.durationMs + cooldownMs + (s.timeAdjustedMs || 0));
   }
 
@@ -653,6 +774,7 @@
 
   function persist() {
     try {
+      if (typeof localStorage === 'undefined') return;
       const { activeMode, settings, preferences, savedRoutines, history } = state;
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         activeMode,
@@ -714,9 +836,12 @@
 
   function getWkfAdvantageText(s = state.session) {
     if (!state.preferences.dualScore || !s) return '';
-    if (s.penaltyAka >= 5) return 'Hansoku Aka · Gana Ao';
-    if (s.penaltyAo >= 5) return 'Hansoku Ao · Gana Aka';
-    const diff = s.score - s.scoreAo;
+    const akaH = (s.penaltyAka || 0) >= 5;
+    const aoH = (s.penaltyAo || 0) >= 5;
+    if (akaH && aoH) return 'Descalificación mutua · Hansoku';
+    if (akaH) return 'Hansoku Aka · Gana Ao';
+    if (aoH) return 'Hansoku Ao · Gana Aka';
+    const diff = (s.score || 0) - (s.scoreAo || 0);
     if (Math.abs(diff) >= 8) {
       return diff > 0 ? 'Ventaja 8 pts (Aka)' : 'Ventaja 8 pts (Ao)';
     }
@@ -742,20 +867,259 @@
     return `Empate (${s.score} - ${s.scoreAo})`;
   }
 
+  function clearSessionSnapshotStorage() {
+    try { if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(SESSION_RECOVERY_KEY); } catch (_) {}
+    try { if (typeof localStorage !== 'undefined') localStorage.removeItem(SESSION_RECOVERY_KEY); } catch (_) {}
+  }
+
+  function sanitizeRecoverySnapshot(snap, now = wallNow()) {
+    if (!snap || typeof snap !== 'object') return null;
+    if (typeof snap.savedAt !== 'number' || !Number.isFinite(snap.savedAt)) return null;
+    const ageMs = now - snap.savedAt;
+    if (ageMs > 12 * 60 * 60 * 1000) return null;
+
+    if (!snap.plan || typeof snap.plan !== 'object' || !VALID_MODES.includes(snap.plan.mode)) return null;
+    if (typeof snap.remainingMs !== 'number' || !Number.isFinite(snap.remainingMs) || snap.remainingMs <= 0) return null;
+    if (typeof snap.durationMs !== 'number' || !Number.isFinite(snap.durationMs) || snap.durationMs <= 0) return null;
+
+    const validRecoverablePhases = ['prep', 'work', 'rest', 'cooldown'];
+    const rawPhase = validRecoverablePhases.includes(snap.phase) ? snap.phase : 'work';
+
+    const rounds = number(snap.plan.rounds, 1, 60, 1);
+    const workMs = number(snap.plan.workMs || snap.plan.durationMs, 1000, 7200000, 60000);
+    const restMs = rounds > 1 ? number(snap.plan.restMs, 0, 600000, 0) : 0;
+    const planDurationMs = number(snap.plan.durationMs, 1000, 86400000, workMs * rounds + restMs * Math.max(0, rounds - 1));
+
+    const cleanPlan = {
+      mode: snap.plan.mode,
+      durationMs: planDurationMs,
+      workMs,
+      restMs,
+      rounds,
+      alerts: number(snap.plan.alerts, 0, 60, 0),
+      cueType: VALID_CUE_TYPES.includes(snap.plan.cueType) ? snap.plan.cueType : 'pip',
+      combatFocus: VALID_COMBAT_FOCUS.includes(snap.plan.combatFocus) ? snap.plan.combatFocus : 'all',
+      customCallouts: sanitizeCustomCallouts(snap.plan.customCallouts)
+    };
+
+    const safeDurationMs = Math.max(1000, Math.round(snap.durationMs));
+    const safeRemainingMs = Math.min(safeDurationMs, Math.max(1, Math.round(snap.remainingMs)));
+    const safeSchedule = Array.isArray(snap.alertSchedule)
+      ? snap.alertSchedule.filter(t => typeof t === 'number' && Number.isFinite(t) && t >= 0 && t < safeDurationMs).sort((a, b) => a - b)
+      : [];
+    const safeAlertIndex = number(snap.alertIndex, 0, safeSchedule.length, 0);
+
+    return {
+      version: 2,
+      savedAt: snap.savedAt,
+      wasRunning: Boolean(snap.wasRunning),
+      cooldownSeconds: number(snap.cooldownSeconds, 0, 300, state && state.preferences ? state.preferences.cooldownSeconds : 0),
+      plan: cleanPlan,
+      phase: rawPhase,
+      round: number(snap.round, 1, rounds, 1),
+      score: number(snap.score, 0, 9999, 0),
+      scoreAo: number(snap.scoreAo, 0, 9999, 0),
+      senshu: snap.senshu === 'aka' || snap.senshu === 'ao' ? snap.senshu : '',
+      penaltyAka: number(snap.penaltyAka, 0, PENALTY_LEVELS.length - 1, 0),
+      penaltyAo: number(snap.penaltyAo, 0, PENALTY_LEVELS.length - 1, 0),
+      scoreHistory: Array.isArray(snap.scoreHistory) ? snap.scoreHistory.slice(-25) : [],
+      durationMs: safeDurationMs,
+      remainingMs: safeRemainingMs,
+      alertSchedule: safeSchedule,
+      alertIndex: safeAlertIndex,
+      alertsFired: number(snap.alertsFired, 0, 999, safeAlertIndex),
+      cueFlags: snap.cueFlags && typeof snap.cueFlags === 'object' ? { ...snap.cueFlags } : {},
+      timeAdjustedMs: typeof snap.timeAdjustedMs === 'number' && Number.isFinite(snap.timeAdjustedMs) ? snap.timeAdjustedMs : 0,
+      elapsedMs: Math.max(0, typeof snap.elapsedMs === 'number' && Number.isFinite(snap.elapsedMs) ? snap.elapsedMs : 0),
+      phaseElapsedRecorded: Boolean(snap.phaseElapsedRecorded)
+    };
+  }
+
+  function fastForwardStaleCues(s, toleranceMs = 1200) {
+    if (!s || s.phase !== 'work') return;
+    if (!s.cueFlags) s.cueFlags = {};
+    const elapsed = Math.max(0, s.durationMs - s.remainingMs);
+    if (s.plan && s.plan.mode === 'random' && Array.isArray(s.alertSchedule)) {
+      while (s.alertIndex < s.alertSchedule.length && s.alertSchedule[s.alertIndex] < elapsed - toleranceMs) {
+        s.alertIndex += 1;
+        s.alertsFired = (s.alertsFired || 0) + 1;
+      }
+    }
+    if (s.durationMs >= 40000 && !s.cueFlags.halfway && s.remainingMs < (s.durationMs / 2) - 2500) {
+      s.cueFlags.halfway = true;
+    }
+    if (s.durationMs >= 15000 && !s.cueFlags.tenSeconds && s.remainingMs <= 8500) {
+      s.cueFlags.tenSeconds = true;
+    }
+  }
+
+  function applyWorkPhaseState(s, boundaryWall, boundaryMono, useMono, scheduleFn = createRandomSchedule) {
+    const workMs = s.plan.workMs || s.plan.durationMs;
+    s.phase = 'work';
+    s.phaseElapsedRecorded = false;
+    s.durationMs = workMs;
+    s.remainingMs = workMs;
+    setSessionDeadlines(s, workMs, boundaryMono, boundaryWall, useMono);
+    s.lastSignalText = '';
+    s.cueFlags = {};
+    if (s.plan.mode === 'random') {
+      s.alertIndex = 0;
+      s.alertsFired = 0;
+      s.alertSchedule = scheduleFn(workMs, s.plan.alerts);
+    }
+  }
+
+  function stepSessionPhase(s, prefs, options = {}) {
+    if (!s || s.completed || s.phase === 'finished' || s.phase === 'idle') {
+      return { transitioned: false, finished: false, toPhase: s ? s.phase : 'idle' };
+    }
+    const isSkip = Boolean(options.isSkip);
+    const boundaryWall = options.boundaryWall !== undefined ? options.boundaryWall : wallNow();
+    const useMono = Boolean(options.useMono && typeof options.boundaryMono === 'number');
+    const boundaryMono = useMono ? options.boundaryMono : 0;
+    const scheduleFn = options.scheduleFn || createRandomSchedule;
+    const cooldownSec = prefs && typeof prefs.cooldownSeconds === 'number' ? prefs.cooldownSeconds : 0;
+
+    recordPhaseElapsed(s, !isSkip);
+
+    if (s.phase === 'prep') {
+      if (!isValidPhaseTransition('prep', 'work')) return { transitioned: false, finished: false, toPhase: s.phase };
+      applyWorkPhaseState(s, boundaryWall, boundaryMono, useMono, scheduleFn);
+      return { transitioned: true, finished: false, toPhase: 'work' };
+    }
+
+    if (s.phase === 'work') {
+      if (s.round >= s.plan.rounds) {
+        if (cooldownSec > 0 && isValidPhaseTransition('work', 'cooldown')) {
+          s.phase = 'cooldown';
+          s.phaseElapsedRecorded = false;
+          s.durationMs = cooldownSec * 1000;
+          s.remainingMs = s.durationMs;
+          setSessionDeadlines(s, s.durationMs, boundaryMono, boundaryWall, useMono);
+          s.cueFlags = { countdownSecond: 4 };
+          return { transitioned: true, finished: false, toPhase: 'cooldown' };
+        }
+        return { transitioned: true, finished: true, toPhase: 'finished' };
+      }
+
+      if ((s.plan.restMs || 0) === 0) {
+        s.round += 1;
+        applyWorkPhaseState(s, boundaryWall, boundaryMono, useMono, scheduleFn);
+        return { transitioned: true, finished: false, toPhase: 'work' };
+      }
+
+      s.phase = 'rest';
+      s.phaseElapsedRecorded = false;
+      s.durationMs = s.plan.restMs;
+      s.remainingMs = s.durationMs;
+      setSessionDeadlines(s, s.durationMs, boundaryMono, boundaryWall, useMono);
+      s.cueFlags = { countdownSecond: 4 };
+      return { transitioned: true, finished: false, toPhase: 'rest' };
+    }
+
+    if (s.phase === 'rest') {
+      s.round += 1;
+      applyWorkPhaseState(s, boundaryWall, boundaryMono, useMono, scheduleFn);
+      return { transitioned: true, finished: false, toPhase: 'work' };
+    }
+
+    if (s.phase === 'cooldown') {
+      return { transitioned: true, finished: true, toPhase: 'finished' };
+    }
+
+    return { transitioned: false, finished: false, toPhase: s.phase };
+  }
+
+  function projectRunningSnapshot(snap, targetWallNow = wallNow()) {
+    const sim = {
+      running: true,
+      paused: false,
+      completed: false,
+      phase: snap.phase,
+      plan: snap.plan,
+      round: snap.round,
+      score: snap.score,
+      scoreAo: snap.scoreAo,
+      senshu: snap.senshu,
+      penaltyAka: snap.penaltyAka,
+      penaltyAo: snap.penaltyAo,
+      scoreHistory: Array.isArray(snap.scoreHistory) ? [...snap.scoreHistory] : [],
+      durationMs: snap.durationMs,
+      remainingMs: snap.remainingMs,
+      phaseStartedAt: snap.savedAt - Math.max(0, snap.durationMs - snap.remainingMs),
+      endAt: snap.savedAt + snap.remainingMs,
+      monoStartedAt: 0,
+      monoEndAt: 0,
+      alertSchedule: Array.isArray(snap.alertSchedule) ? [...snap.alertSchedule] : [],
+      alertIndex: snap.alertIndex || 0,
+      alertsFired: snap.alertsFired || 0,
+      cueFlags: snap.cueFlags ? { ...snap.cueFlags } : {},
+      timeAdjustedMs: snap.timeAdjustedMs || 0,
+      elapsedMs: snap.elapsedMs || 0,
+      phaseElapsedRecorded: Boolean(snap.phaseElapsedRecorded)
+    };
+
+    const effectiveNow = Math.max(snap.savedAt, targetWallNow);
+    const prefsForSim = {
+      cooldownSeconds: typeof snap.cooldownSeconds === 'number'
+        ? snap.cooldownSeconds
+        : (state && state.preferences ? state.preferences.cooldownSeconds : 0)
+    };
+
+    let guard = 0;
+    while (sim.running && effectiveNow >= sim.endAt && guard < 300) {
+      const res = stepSessionPhase(sim, prefsForSim, {
+        boundaryWall: sim.endAt,
+        useMono: false,
+        isSkip: false
+      });
+      guard += 1;
+      if (res.finished || !res.transitioned) {
+        sim.completed = true;
+        sim.running = false;
+        sim.phase = 'finished';
+        sim.remainingMs = 0;
+        break;
+      }
+    }
+
+    if (guard >= 300 && sim.running) {
+      sim.completed = true;
+      sim.running = false;
+      sim.phase = 'finished';
+      sim.remainingMs = 0;
+    }
+
+    if (sim.running && !sim.completed) {
+      sim.remainingMs = Math.max(1, sim.endAt - effectiveNow);
+      fastForwardStaleCues(sim, 0);
+    }
+
+    return sim;
+  }
+
   function persistSessionSnapshot() {
     const s = state.session;
-    if (!s || (!s.running && !s.paused)) {
-      try { sessionStorage.removeItem(SESSION_RECOVERY_KEY); } catch (_) {}
+    if (!s || (!s.running && !s.paused) || s.phase === 'finished' || s.phase === 'idle') {
+      clearSessionSnapshotStorage();
       return;
     }
     try {
-      const now = Date.now();
-      const liveRem = s.running ? Math.max(0, s.endAt - now) : s.remainingMs;
-      const phase = s.phase === 'prep' ? 'work' : s.phase;
-      const remainingMs = s.phase === 'prep' ? (s.plan.workMs || s.plan.durationMs) : liveRem;
-      const durationMs = s.phase === 'prep' ? (s.plan.workMs || s.plan.durationMs) : s.durationMs;
-      sessionStorage.setItem(SESSION_RECOVERY_KEY, JSON.stringify({
+      const now = wallNow();
+      const liveRem = getLiveRemainingMs(s);
+      const isPausedPrep = !s.running && s.phase === 'prep';
+      const phase = isPausedPrep ? 'work' : s.phase;
+      const remainingMs = isPausedPrep ? (s.plan.workMs || s.plan.durationMs) : liveRem;
+      const durationMs = isPausedPrep ? (s.plan.workMs || s.plan.durationMs) : s.durationMs;
+      if (remainingMs <= 0) {
+        clearSessionSnapshotStorage();
+        return;
+      }
+      const payload = JSON.stringify({
+        version: 2,
         savedAt: now,
+        wasRunning: Boolean(s.running),
+        cooldownSeconds: state.preferences.cooldownSeconds || 0,
         plan: s.plan,
         phase,
         round: s.round,
@@ -772,43 +1136,132 @@
         alertSchedule: s.alertSchedule || [],
         cueFlags: s.cueFlags ? { ...s.cueFlags } : {},
         timeAdjustedMs: s.timeAdjustedMs || 0,
-        elapsedMs: s.elapsedMs || 0
-      }));
+        elapsedMs: s.elapsedMs || 0,
+        phaseElapsedRecorded: Boolean(s.phaseElapsedRecorded)
+      });
+      try { if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(SESSION_RECOVERY_KEY, payload); } catch (_) {}
+      try { if (typeof localStorage !== 'undefined') localStorage.setItem(SESSION_RECOVERY_KEY, payload); } catch (_) {}
     } catch (_) {}
   }
 
-  function readSessionSnapshot() {
+  function readSessionSnapshot(now = wallNow()) {
     try {
-      const raw = sessionStorage.getItem(SESSION_RECOVERY_KEY);
+      let raw = null;
+      try { if (typeof sessionStorage !== 'undefined') raw = sessionStorage.getItem(SESSION_RECOVERY_KEY); } catch (_) {}
+      if (!raw) {
+        try { if (typeof localStorage !== 'undefined') raw = localStorage.getItem(SESSION_RECOVERY_KEY); } catch (_) {}
+      }
       if (!raw) return null;
-      const snap = JSON.parse(raw);
-      if (!snap || typeof snap !== 'object' || Date.now() - snap.savedAt > 4 * 60 * 60 * 1000) {
-        sessionStorage.removeItem(SESSION_RECOVERY_KEY);
+
+      const parsed = JSON.parse(raw);
+      const validSnap = sanitizeRecoverySnapshot(parsed, now);
+      if (!validSnap) {
+        clearSessionSnapshotStorage();
         return null;
       }
-      if (!snap.plan || typeof snap.plan !== 'object' || !VALID_MODES.includes(snap.plan.mode)) {
-        sessionStorage.removeItem(SESSION_RECOVERY_KEY);
-        return null;
+
+      if (validSnap.wasRunning) {
+        const projected = projectRunningSnapshot(validSnap, now);
+        if (projected.completed) {
+          // Running session already expired while app was closed — avoid phantom recovery banner
+          clearSessionSnapshotStorage();
+          return null;
+        }
       }
-      if (typeof snap.remainingMs !== 'number' || snap.remainingMs <= 0 || typeof snap.durationMs !== 'number') {
-        sessionStorage.removeItem(SESSION_RECOVERY_KEY);
-        return null;
-      }
-      return snap;
-    } catch (_) { return null; }
+
+      return validSnap;
+    } catch (_) {
+      clearSessionSnapshotStorage();
+      return null;
+    }
   }
 
   function acceptSessionRecovery() {
-    const snap = state.ui.recoverySnapshot;
-    if (!snap) return;
+    const rawSnap = state.ui.recoverySnapshot;
+    if (!rawSnap) return;
+    const now = wallNow();
+    const snap = sanitizeRecoverySnapshot(rawSnap, now);
+    state.ui.recoveryAvailable = false;
+    state.ui.recoverySnapshot = null;
+    clearSessionSnapshotStorage();
+
+    if (!snap) {
+      render();
+      showToast('La sesión guardada ya no es válida.', 'warning');
+      return;
+    }
+
     if (snap.plan && VALID_MODES.includes(snap.plan.mode)) {
       state.activeMode = snap.plan.mode;
     }
+
+    stopTick();
+    clearFeedbackQueue();
+    clearSessionUiTimers();
+
+    if (snap.wasRunning) {
+      const projected = projectRunningSnapshot(snap, now);
+      if (projected.completed) {
+        state.session = {
+          ...createIdleSession(snap.plan.mode),
+          plan: snap.plan,
+          round: snap.plan.rounds,
+          score: projected.score,
+          scoreAo: projected.scoreAo,
+          senshu: projected.senshu,
+          penaltyAka: projected.penaltyAka,
+          penaltyAo: projected.penaltyAo,
+          scoreHistory: projected.scoreHistory,
+          timeAdjustedMs: projected.timeAdjustedMs,
+          elapsedMs: projected.elapsedMs,
+          phaseElapsedRecorded: true
+        };
+        finishSession();
+        return;
+      }
+
+      const mNow = monoNow();
+      state.session = {
+        ...createIdleSession(snap.plan.mode),
+        running: true,
+        paused: false,
+        phase: projected.phase,
+        plan: snap.plan,
+        round: projected.round,
+        score: projected.score,
+        scoreAo: projected.scoreAo,
+        senshu: projected.senshu,
+        penaltyAka: projected.penaltyAka,
+        penaltyAo: projected.penaltyAo,
+        scoreHistory: projected.scoreHistory,
+        durationMs: projected.durationMs,
+        remainingMs: projected.remainingMs,
+        alertSchedule: projected.alertSchedule,
+        alertIndex: projected.alertIndex,
+        alertsFired: projected.alertsFired,
+        cueFlags: projected.cueFlags,
+        timeAdjustedMs: projected.timeAdjustedMs,
+        elapsedMs: projected.elapsedMs,
+        phaseElapsedRecorded: projected.phaseElapsedRecorded,
+        startedAt: now
+      };
+      setSessionDeadlines(state.session, projected.remainingMs, mNow, now, true);
+      prepareAudio();
+      acquireWakeLock();
+      render();
+      scheduleTick();
+      persistSessionSnapshot();
+      showToast('Sesión activa sincronizada y reanudada.');
+      return;
+    }
+
+    const isPrep = snap.phase === 'prep';
+    const planWorkMs = snap.plan ? (snap.plan.workMs || snap.plan.durationMs) : 0;
     state.session = {
       ...createIdleSession(snap.plan ? snap.plan.mode : state.activeMode),
       running: false,
       paused: true,
-      phase: snap.phase || 'work',
+      phase: isPrep ? 'work' : (snap.phase || 'work'),
       plan: snap.plan,
       round: snap.round || 1,
       score: snap.score || 0,
@@ -817,18 +1270,18 @@
       penaltyAka: snap.penaltyAka || 0,
       penaltyAo: snap.penaltyAo || 0,
       scoreHistory: Array.isArray(snap.scoreHistory) ? snap.scoreHistory : [],
-      durationMs: snap.durationMs,
-      remainingMs: snap.remainingMs,
-      alertSchedule: snap.alertSchedule || [],
-      alertIndex: snap.alertIndex || 0,
-      alertsFired: snap.alertsFired || 0,
-      cueFlags: snap.phase === 'prep' ? {} : (snap.cueFlags ? { ...snap.cueFlags } : {}),
+      durationMs: isPrep ? planWorkMs : snap.durationMs,
+      remainingMs: isPrep ? planWorkMs : snap.remainingMs,
+      alertSchedule: isPrep && snap.plan.mode === 'random' && (!snap.alertSchedule || !snap.alertSchedule.length)
+        ? createRandomSchedule(planWorkMs, snap.plan.alerts)
+        : (snap.alertSchedule || []),
+      alertIndex: isPrep ? 0 : (snap.alertIndex || 0),
+      alertsFired: isPrep ? 0 : (snap.alertsFired || 0),
+      cueFlags: isPrep ? {} : (snap.cueFlags ? { ...snap.cueFlags } : {}),
       timeAdjustedMs: snap.timeAdjustedMs || 0,
-      elapsedMs: snap.elapsedMs || 0
+      elapsedMs: snap.elapsedMs || 0,
+      phaseElapsedRecorded: isPrep ? false : Boolean(snap.phaseElapsedRecorded)
     };
-    state.ui.recoveryAvailable = false;
-    state.ui.recoverySnapshot = null;
-    try { sessionStorage.removeItem(SESSION_RECOVERY_KEY); } catch (_) {}
     render();
     showToast('Sesión anterior restaurada en pausa.');
   }
@@ -836,7 +1289,7 @@
   function dismissSessionRecovery() {
     state.ui.recoveryAvailable = false;
     state.ui.recoverySnapshot = null;
-    try { sessionStorage.removeItem(SESSION_RECOVERY_KEY); } catch (_) {}
+    clearSessionSnapshotStorage();
     render();
   }
 
@@ -885,13 +1338,15 @@
   }
 
   function calculateStreakDays(history = state.history) {
-    if (!history.length) return 0;
-    const daySet = new Set(
-      history.map(item => {
-        const d = new Date(item.completedAt);
-        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      })
-    );
+    if (!Array.isArray(history) || !history.length) return 0;
+    const daySet = new Set();
+    for (const item of history) {
+      if (!item) continue;
+      const d = new Date(item.completedAt);
+      if (Number.isNaN(d.valueOf())) continue;
+      daySet.add(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`);
+    }
+    if (!daySet.size) return 0;
     const cursor = new Date();
     cursor.setHours(0, 0, 0, 0);
     const todayKey = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}-${String(cursor.getDate()).padStart(2, '0')}`;
@@ -1008,7 +1463,9 @@
   function progressTotalFor(session = state.session) {
     if (!session || session.phase === 'finished') return 1;
     if (session.phase === 'idle' || session.phase === 'prep') return 0;
-    const cooldownMs = (state.preferences.cooldownSeconds || 0) * 1000;
+    const cooldownMs = session.phase === 'cooldown'
+      ? session.durationMs
+      : ((state.preferences.cooldownSeconds || 0) * 1000);
     const totalPlanMs = session.plan.durationMs + cooldownMs + (session.timeAdjustedMs || 0);
     if (totalPlanMs <= 0) return 0;
     const rem = getTotalRemainingMs(session);
@@ -1016,7 +1473,9 @@
   }
 
   function getTotalRemainingMs(session = state.session) {
-    const cooldownMs = (state.preferences.cooldownSeconds || 0) * 1000;
+    const cooldownMs = (session && session.phase === 'cooldown')
+      ? session.durationMs
+      : ((state.preferences.cooldownSeconds || 0) * 1000);
     if (session.phase === 'cooldown') return session.remainingMs;
     if (session.plan.rounds <= 1 && !cooldownMs) return session.remainingMs;
     if (session.phase === 'idle' || session.phase === 'prep') return session.plan.durationMs + cooldownMs;
@@ -1094,7 +1553,7 @@
             <button class="icon-button" type="button" data-action="share-config" title="Compartir enlace de esta rutina" aria-label="Compartir configuración">${icon('share')}</button>
             <button class="icon-button" type="button" data-action="fullscreen" title="Pantalla completa (F)" aria-label="Pantalla completa">${icon('fullscreen')}</button>
             <button class="icon-button" type="button" data-action="open-history" id="openHistoryButton" title="Ver historial" aria-label="Ver historial">${icon('history')}</button>
-            <span class="connection-dot ${navigator.onLine ? '' : 'offline'}" id="connectionDot" role="status" aria-label="${navigator.onLine ? 'Con conexión' : 'Sin conexión'}" title="${navigator.onLine ? 'Con conexión' : 'Sin conexión'}"></span>
+            <span class="connection-dot ${(typeof navigator === 'undefined' || navigator.onLine !== false) ? '' : 'offline'}" id="connectionDot" role="status" aria-label="${(typeof navigator === 'undefined' || navigator.onLine !== false) ? 'Con conexión' : 'Sin conexión'}" title="${(typeof navigator === 'undefined' || navigator.onLine !== false) ? 'Con conexión' : 'Sin conexión'}"></span>
           </div>
         </header>
 
@@ -1590,6 +2049,36 @@
     return `<span class="switch-copy"><span class="switch-title">${title}</span><span class="switch-help">${help}</span></span><button class="switch" type="button" data-action="toggle-preference" data-preference="${preference}" aria-pressed="${isOn}" aria-label="${title}: ${isOn ? 'activado' : 'desactivado'}"></button>`;
   }
 
+  function buildHistoryStatsInner(statsSource) {
+    const total = statsSource.reduce((sum, item) => sum + (item.durationMs || 0), 0);
+    const avgDuration = statsSource.length ? Math.round(total / statsSource.length) : 0;
+    const totalKcal = Math.round(statsSource.reduce((sum, item) => sum + (item.kcal || 0), 0) * 10) / 10;
+    const weekStart = new Date();
+    weekStart.setHours(0, 0, 0, 0);
+    weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7));
+    const weekTotal = statsSource.filter(item => new Date(item.completedAt) >= weekStart).reduce((sum, item) => sum + (item.durationMs || 0), 0);
+    const streakDays = calculateStreakDays(statsSource);
+    return `
+      <div class="stat"><span class="stat-value">${statsSource.length}</span><span class="stat-label">Sesiones</span></div>
+      <div class="stat"><span class="stat-value">${streakDays} ${streakDays === 1 ? 'día' : 'días'}</span><span class="stat-label">Racha actual</span></div>
+      <div class="stat"><span class="stat-value">${formatDuration(weekTotal)}</span><span class="stat-label">Esta semana</span></div>
+      <div class="stat"><span class="stat-value">${formatDuration(avgDuration)}</span><span class="stat-label">Promedio</span></div>
+      <div class="stat"><span class="stat-value">${totalKcal} kcal</span><span class="stat-label">Total Kcal</span></div>
+      <div class="stat"><span class="stat-value">${formatDuration(total)}</span><span class="stat-label">Acumulado</span></div>`;
+  }
+
+  function buildWeeklyChartInner(statsSource) {
+    const weeklyChart = getWeeklyActivity(statsSource);
+    return weeklyChart.map(day => `
+      <div class="chart-col" title="${day.label}: ${formatDuration(day.durationMs)} (${day.sessions} sesiones)">
+        <div class="chart-bar-wrap">
+          <div class="chart-bar ${day.durationMs > 0 ? 'has-data' : ''}" style="height:${day.heightPct}%"></div>
+        </div>
+        <span class="chart-label">${day.label}</span>
+      </div>
+    `).join('');
+  }
+
   function renderHistoryModal() {
     const history = state.history;
     const filter = state.ui.historyFilter;
@@ -1602,15 +2091,6 @@
       const scoreTxt = `aka ${item.score} ao ${item.scoreAo}`.toLowerCase();
       return modeTxt.includes(searchQuery) || dateTxt.includes(searchQuery) || scoreTxt.includes(searchQuery);
     });
-    const total = history.reduce((sum, item) => sum + item.durationMs, 0);
-    const avgDuration = history.length ? Math.round(total / history.length) : 0;
-    const totalKcal = history.reduce((sum, item) => sum + (item.kcal || 0), 0);
-    const weekStart = new Date();
-    weekStart.setHours(0, 0, 0, 0);
-    weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7));
-    const weekTotal = history.filter(item => new Date(item.completedAt) >= weekStart).reduce((sum, item) => sum + item.durationMs, 0);
-    const streakDays = calculateStreakDays(history);
-    const weeklyChart = getWeeklyActivity(history);
     const confirming = state.ui.confirmClearHistory;
 
     return `<div class="modal-backdrop" data-action="close-history">
@@ -1622,24 +2102,8 @@
           </div>
           <button class="icon-button" type="button" id="closeHistoryButton" data-action="close-history" aria-label="Cerrar historial">${icon('close')}</button>
         </div>
-        <div class="history-stats">
-          <div class="stat"><span class="stat-value">${history.length}</span><span class="stat-label">Sesiones</span></div>
-          <div class="stat"><span class="stat-value">${streakDays} ${streakDays === 1 ? 'día' : 'días'}</span><span class="stat-label">Racha actual</span></div>
-          <div class="stat"><span class="stat-value">${formatDuration(weekTotal)}</span><span class="stat-label">Esta semana</span></div>
-          <div class="stat"><span class="stat-value">${formatDuration(avgDuration)}</span><span class="stat-label">Promedio</span></div>
-          <div class="stat"><span class="stat-value">${totalKcal} kcal</span><span class="stat-label">Total Kcal</span></div>
-          <div class="stat"><span class="stat-value">${formatDuration(total)}</span><span class="stat-label">Acumulado</span></div>
-        </div>
-        <div class="weekly-chart" aria-label="Actividad de los últimos 7 días">
-          ${weeklyChart.map(day => `
-            <div class="chart-col" title="${day.label}: ${formatDuration(day.durationMs)} (${day.sessions} sesiones)">
-              <div class="chart-bar-wrap">
-                <div class="chart-bar ${day.durationMs > 0 ? 'has-data' : ''}" style="height:${day.heightPct}%"></div>
-              </div>
-              <span class="chart-label">${day.label}</span>
-            </div>
-          `).join('')}
-        </div>
+        <div class="history-stats">${buildHistoryStatsInner(filtered)}</div>
+        <div class="weekly-chart" aria-label="Actividad de los últimos 7 días">${buildWeeklyChartInner(filtered)}</div>
         <div class="history-search-row">
           <input class="text-input" id="historySearchInput" type="search" placeholder="Buscar por fecha, modo o tanteador…" value="${escapeHtml(state.ui.historySearchQuery || '')}" aria-label="Buscar en historial">
         </div>
@@ -1731,6 +2195,7 @@
   }
 
   function updateLiveUi() {
+    if (!hasDom) return;
     const s = state.session;
     updateDocumentTitle(s);
     if (!cachedDom || !cachedDom.card || !cachedDom.card.isConnected) {
@@ -1751,14 +2216,18 @@
 
     if (phase.dataset.currentLabel !== copy.label) {
       phase.dataset.currentLabel = copy.label;
-      if (document.hidden || s.phase === 'prep' || state.ui.alertFlash) {
+      if ((hasDom && document.hidden) || s.phase === 'prep' || state.ui.alertFlash) {
         phase.textContent = copy.label;
         phase.classList.toggle('compact-kicker', copy.label.length > 16);
       } else {
         phase.classList.remove('phase-enter');
         phase.classList.add('phase-exit');
         clearTimeout(phaseTransitionTimer);
+        const capturedSessionId = s.sessionId;
         phaseTransitionTimer = setTimeout(() => {
+          phaseTransitionTimer = 0;
+          if (!state.session || state.session.sessionId !== capturedSessionId) return;
+          if (!phase.isConnected) return;
           phase.textContent = copy.label;
           phase.classList.toggle('compact-kicker', copy.label.length > 16);
           phase.classList.remove('phase-exit');
@@ -1867,8 +2336,8 @@
   }
 
   function updateWkfAdvantageBadge(s) {
-    const badge = document.getElementById('wkfAdvantageBadge');
     const advText = getWkfAdvantageText(s);
+    const badge = hasDom ? document.getElementById('wkfAdvantageBadge') : null;
     if (badge) {
       badge.textContent = advText;
       badge.style.display = advText ? 'inline-flex' : 'none';
@@ -1881,6 +2350,7 @@
       s.advantageAnnounced = false;
     }
 
+    if (!hasDom) return;
     const akaCorner = document.querySelector('.score-fighter.aka');
     const aoCorner = document.querySelector('.score-fighter.ao');
     if (akaCorner && aoCorner) {
@@ -1921,23 +2391,77 @@
   }
 
   function scheduleTick() {
-    cancelAnimationFrame(animationFrame);
-    animationFrame = requestAnimationFrame(tick);
+    stopTick();
+    const s = state.session;
+    if (!s || !s.running) return;
+    const expectedSessionId = s.sessionId;
+    const isHidden = hasDom && document.visibilityState === 'hidden';
+    const rem = Math.max(0, s.remainingMs || 0);
+    const msToNextSecond = (rem % 1000) || 1000;
+    const backupDelayMs = isHidden
+      ? Math.max(90, Math.min(450, rem + 12, msToNextSecond + 12))
+      : Math.max(90, Math.min(260, rem + 16, msToNextSecond + 20));
+
+    if (!isHidden && typeof requestAnimationFrame === 'function') {
+      animationFrame = requestAnimationFrame(() => {
+        animationFrame = 0;
+        if (!state.session || !state.session.running || state.session.sessionId !== expectedSessionId) return;
+        tick();
+      });
+    }
+
+    backupTickTimer = setTimeout(() => {
+      backupTickTimer = 0;
+      if (!state.session || !state.session.running || state.session.sessionId !== expectedSessionId) return;
+      tick();
+    }, backupDelayMs);
   }
 
   function stopTick() {
-    cancelAnimationFrame(animationFrame);
+    if (animationFrame && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(animationFrame);
+    }
     animationFrame = 0;
+    if (backupTickTimer) {
+      clearTimeout(backupTickTimer);
+      backupTickTimer = 0;
+    }
+  }
+
+  function clearSessionUiTimers() {
+    clearTimeout(alertFlashTimer);
+    alertFlashTimer = 0;
+    clearTimeout(phaseTransitionTimer);
+    phaseTransitionTimer = 0;
+    clearTimeout(pipFiredTimer);
+    pipFiredTimer = 0;
+    state.ui.alertFlash = false;
+    state.ui.lastCallout = '';
+    if (hasDom) {
+      const ring = document.getElementById('progressRing');
+      if (ring) ring.classList.remove('pip-fired');
+    }
+  }
+
+  function flushPendingSwUpdateToast() {
+    if (pendingSwUpdateToast && (!state.session || (!state.session.running && !state.session.paused))) {
+      pendingSwUpdateToast = false;
+      showToast('Hay una actualización disponible al recargar.');
+    }
   }
 
   function triggerAlertFlash(calloutText = '¡Señal!') {
     clearTimeout(alertFlashTimer);
     clearTimeout(phaseTransitionTimer);
+    phaseTransitionTimer = 0;
     state.ui.alertFlash = true;
     state.ui.lastCallout = calloutText;
-    state.session.lastSignalText = calloutText;
+    if (state.session) state.session.lastSignalText = calloutText;
     updateLiveUi();
+    const capturedSessionId = state.session && state.session.sessionId;
     alertFlashTimer = setTimeout(() => {
+      alertFlashTimer = 0;
+      if (!state.session || state.session.sessionId !== capturedSessionId) return;
       state.ui.alertFlash = false;
       state.ui.lastCallout = '';
       updateLiveUi();
@@ -1955,12 +2479,18 @@
       later(() => say(callout, true), 95);
     }
     triggerAlertFlash(callout);
-    const ring = document.getElementById('progressRing');
-    if (ring) {
-      ring.classList.remove('pip-fired');
-      void ring.offsetWidth;
-      ring.classList.add('pip-fired');
-      setTimeout(() => ring.classList.remove('pip-fired'), 650);
+    if (hasDom) {
+      const ring = document.getElementById('progressRing');
+      if (ring) {
+        clearTimeout(pipFiredTimer);
+        ring.classList.remove('pip-fired');
+        void ring.offsetWidth;
+        ring.classList.add('pip-fired');
+        pipFiredTimer = setTimeout(() => {
+          pipFiredTimer = 0;
+          if (ring.isConnected) ring.classList.remove('pip-fired');
+        }, 650);
+      }
     }
   }
 
@@ -1970,16 +2500,21 @@
       showToast('Elegí una duración mayor a cero para empezar.', 'warning');
       return;
     }
-    state.ui.recoveryAvailable = false;
-    state.ui.recoverySnapshot = null;
+    if (state.ui.recoveryAvailable) {
+      state.ui.recoveryAvailable = false;
+      state.ui.recoverySnapshot = null;
+      clearSessionSnapshotStorage();
+    }
 
     prepareAudio();
-    acquireWakeLock();
-    const now = Date.now();
+    const wNow = wallNow();
+    const mNow = monoNow();
+
     if (state.session.paused) {
       state.session.running = true;
       state.session.paused = false;
-      state.session.endAt = now + state.session.remainingMs;
+      setSessionDeadlines(state.session, state.session.remainingMs, mNow, wNow, true);
+      acquireWakeLock();
       render();
       scheduleTick();
       showToast('Sesión reanudada.');
@@ -1987,28 +2522,35 @@
       return;
     }
 
+    stopTick();
+    clearFeedbackQueue();
+    clearSessionUiTimers();
+
     const usePrep = state.preferences.preparation;
     const prepDurationMs = number(state.preferences.prepSeconds, 3, 15, 3) * 1000;
     const firstWorkMs = currentPlan.workMs || currentPlan.durationMs;
     const firstPhaseDuration = usePrep ? prepDurationMs : firstWorkMs;
     const initialCountdownSec = Math.ceil(firstPhaseDuration / 1000);
 
-    state.session = {
+    const nextSession = {
       ...createIdleSession(),
       running: true,
       plan: currentPlan,
       durationMs: firstPhaseDuration,
       remainingMs: firstPhaseDuration,
       phase: usePrep ? 'prep' : 'work',
-      phaseStartedAt: now,
-      endAt: now + firstPhaseDuration,
-      startedAt: now,
+      startedAt: wNow,
       alertSchedule: currentPlan.mode === 'random' ? createRandomSchedule(firstWorkMs, currentPlan.alerts) : [],
       cueFlags: { countdownSecond: usePrep ? Math.min(4, initialCountdownSec) : 4 }
     };
+    setSessionDeadlines(nextSession, firstPhaseDuration, mNow, wNow, true);
+    state.session = nextSession;
+
+    acquireWakeLock();
     if (state.session.phase === 'work') {
       announceWorkStart(true);
     } else {
+      primeSpeechForSession();
       playCue('prep');
     }
     render();
@@ -2019,11 +2561,13 @@
   function pauseSession() {
     const s = state.session;
     if (!s.running) return;
-    s.remainingMs = Math.max(0, s.endAt - Date.now());
+    s.remainingMs = getLiveRemainingMs(s);
     s.running = false;
     s.paused = true;
+    s.monoEndAt = 0;
     stopTick();
     clearFeedbackQueue();
+    clearSessionUiTimers();
     releaseWakeLock();
     render();
     showToast('Sesión pausada.');
@@ -2033,30 +2577,33 @@
   function resetSession() {
     clearFeedbackQueue();
     stopTick();
-    clearTimeout(alertFlashTimer);
-    state.ui.alertFlash = false;
-    state.ui.lastCallout = '';
+    clearSessionUiTimers();
     state.ui.recoveryAvailable = false;
     state.ui.recoverySnapshot = null;
     releaseWakeLock();
-    try { sessionStorage.removeItem(SESSION_RECOVERY_KEY); } catch (_) {}
+    clearSessionSnapshotStorage();
     state.session = createIdleSession();
     render();
+    flushPendingSwUpdateToast();
   }
 
   function skipCurrentPhase() {
     const s = state.session;
     if (!canSkipPhase(s)) return;
     clearFeedbackQueue();
-    const now = Date.now();
+    clearSessionUiTimers();
+    const wNow = wallNow();
+    const mNow = monoNow();
     if (s.running) {
-      s.remainingMs = Math.max(0, s.endAt - now);
+      s.remainingMs = getLiveRemainingMs(s);
     }
     const isSilent = Boolean(s.paused);
-    advancePhase(now, isSilent, true);
+    const useMono = Boolean(s.running);
+    advancePhase(wNow, isSilent, true, useMono ? mNow : undefined);
     if (s.paused && s.running === false && s.phase !== 'finished') {
-      s.phaseStartedAt = now;
-      s.endAt = now + s.remainingMs;
+      s.phaseStartedAt = wNow;
+      s.endAt = wNow + s.remainingMs;
+      s.monoEndAt = 0;
       render();
     } else if (s.running) {
       scheduleTick();
@@ -2067,15 +2614,22 @@
   function adjustRemainingTime(deltaMs) {
     const s = state.session;
     if ((!s.running && !s.paused) || s.phase === 'prep' || s.phase === 'finished') return;
-    const now = Date.now();
-    const currentRem = s.running ? Math.max(0, s.endAt - now) : s.remainingMs;
+    const wNow = wallNow();
+    const mNow = monoNow();
+    const currentRem = getLiveRemainingMs(s);
     if (deltaMs < 0 && currentRem <= 15000) {
-      const btn = document.querySelector('[data-action="adjust-time"][data-delta-ms="-15000"]');
-      if (btn) {
-        btn.classList.remove('shake');
-        void btn.offsetWidth;
-        btn.classList.add('shake');
-        setTimeout(() => btn.classList.remove('shake'), 400);
+      if (hasDom) {
+        const btn = document.querySelector('[data-action="adjust-time"][data-delta-ms="-15000"]');
+        if (btn) {
+          clearTimeout(adjustShakeTimer);
+          btn.classList.remove('shake');
+          void btn.offsetWidth;
+          btn.classList.add('shake');
+          adjustShakeTimer = setTimeout(() => {
+            adjustShakeTimer = 0;
+            if (btn.isConnected) btn.classList.remove('shake');
+          }, 400);
+        }
       }
       return showToast('No se puede restar: quedan 15 segundos o menos.', 'warning');
     }
@@ -2086,11 +2640,24 @@
     s.durationMs = Math.max(s.durationMs + appliedDelta, nextRem);
     s.timeAdjustedMs = (s.timeAdjustedMs || 0) + appliedDelta;
 
-    if (s.running) s.endAt = now + nextRem;
+    if (s.running) {
+      const elapsedInPhase = Math.max(0, s.durationMs - nextRem);
+      s.phaseStartedAt = wNow - elapsedInPhase;
+      s.endAt = wNow + nextRem;
+      if (isUsingMonotonicDeadline(s) || customClock) {
+        s.monoStartedAt = mNow - elapsedInPhase;
+        s.monoEndAt = mNow + nextRem;
+      }
+      scheduleTick();
+    }
+    if (!s.cueFlags) s.cueFlags = {};
     if (nextRem > 10000) {
       s.cueFlags.tenSeconds = false;
     } else if (currentRem > 10000 && nextRem <= 9000) {
       s.cueFlags.tenSeconds = true;
+    }
+    if (nextRem <= 10000 && s.durationMs >= 40000 && currentRem > s.durationMs / 2) {
+      s.cueFlags.halfway = true;
     }
     if (s.plan.mode === 'random' && Array.isArray(s.alertSchedule)) {
       s.alertSchedule = s.alertSchedule.filter(alertTime => alertTime < s.durationMs);
@@ -2101,6 +2668,7 @@
   }
 
   function animateScoreBump(fighter = 'aka') {
+    if (!hasDom) return;
     const id = fighter === 'ao' ? 'scoreAoValue' : 'scoreValue';
     const node = document.getElementById(id);
     if (!node) return;
@@ -2108,7 +2676,9 @@
     target.classList.remove('score-bump');
     void target.offsetWidth;
     target.classList.add('score-bump');
-    window.setTimeout(() => target.classList.remove('score-bump'), 400);
+    setTimeout(() => {
+      if (target.isConnected) target.classList.remove('score-bump');
+    }, 400);
   }
 
   function pushScoreSnapshot(actionName = '') {
@@ -2124,7 +2694,7 @@
       action: actionName,
       remainingMs: s.remainingMs,
       round: s.round,
-      timestamp: Date.now()
+      timestamp: wallNow()
     });
     if (s.scoreHistory.length > 25) s.scoreHistory.shift();
   }
@@ -2142,29 +2712,31 @@
     s.penaltyAka = prev.penaltyAka;
     s.penaltyAo = prev.penaltyAo;
 
-    const scoreNode = document.getElementById('scoreValue');
-    if (scoreNode) scoreNode.textContent = String(s.score);
-    const scoreAoNode = document.getElementById('scoreAoValue');
-    if (scoreAoNode) scoreAoNode.textContent = String(s.scoreAo);
+    if (hasDom) {
+      const scoreNode = document.getElementById('scoreValue');
+      if (scoreNode) scoreNode.textContent = String(s.score);
+      const scoreAoNode = document.getElementById('scoreAoValue');
+      if (scoreAoNode) scoreAoNode.textContent = String(s.scoreAo);
 
-    const btnAka = document.querySelector('[data-action="toggle-senshu"][data-fighter="aka"]');
-    const btnAo = document.querySelector('[data-action="toggle-senshu"][data-fighter="ao"]');
-    if (btnAka) btnAka.classList.toggle('active', s.senshu === 'aka');
-    if (btnAo) btnAo.classList.toggle('active', s.senshu === 'ao');
+      const btnAka = document.querySelector('[data-action="toggle-senshu"][data-fighter="aka"]');
+      const btnAo = document.querySelector('[data-action="toggle-senshu"][data-fighter="ao"]');
+      if (btnAka) btnAka.classList.toggle('active', s.senshu === 'aka');
+      if (btnAo) btnAo.classList.toggle('active', s.senshu === 'ao');
 
-    const penAkaBtn = document.querySelector('[data-action="cycle-penalty"][data-fighter="aka"]');
-    if (penAkaBtn) {
-      penAkaBtn.textContent = PENALTY_LEVELS[s.penaltyAka] || 'Falta';
-      penAkaBtn.classList.toggle('active', s.penaltyAka > 0);
+      const penAkaBtn = document.querySelector('[data-action="cycle-penalty"][data-fighter="aka"]');
+      if (penAkaBtn) {
+        penAkaBtn.textContent = PENALTY_LEVELS[s.penaltyAka] || 'Falta';
+        penAkaBtn.classList.toggle('active', s.penaltyAka > 0);
+      }
+      const penAoBtn = document.querySelector('[data-action="cycle-penalty"][data-fighter="ao"]');
+      if (penAoBtn) {
+        penAoBtn.textContent = PENALTY_LEVELS[s.penaltyAo] || 'Falta';
+        penAoBtn.classList.toggle('active', s.penaltyAo > 0);
+      }
+
+      const undoBtns = document.querySelectorAll('[data-action="undo-score"]');
+      undoBtns.forEach(b => { b.disabled = s.scoreHistory.length === 0; });
     }
-    const penAoBtn = document.querySelector('[data-action="cycle-penalty"][data-fighter="ao"]');
-    if (penAoBtn) {
-      penAoBtn.textContent = PENALTY_LEVELS[s.penaltyAo] || 'Falta';
-      penAoBtn.classList.toggle('active', s.penaltyAo > 0);
-    }
-
-    const undoBtns = document.querySelectorAll('[data-action="undo-score"]');
-    undoBtns.forEach(b => { b.disabled = s.scoreHistory.length === 0; });
 
     updateWkfAdvantageBadge(s);
     if (!state.preferences.dualScore) {
@@ -2186,8 +2758,8 @@
     }
 
     const needsStructuralRender = !state.preferences.dualScore && ((oldScore === 0 && s.score > 0) || (oldScore > 0 && s.score === 0));
-    const scoreNode = document.getElementById('scoreValue');
-    const scoreAoNode = document.getElementById('scoreAoValue');
+    const scoreNode = hasDom ? document.getElementById('scoreValue') : null;
+    const scoreAoNode = hasDom ? document.getElementById('scoreAoValue') : null;
 
     if (needsStructuralRender || !scoreNode) {
       render();
@@ -2200,8 +2772,10 @@
       updateWkfAdvantageBadge(s);
     }
 
-    const undoBtns = document.querySelectorAll('[data-action="undo-score"]');
-    undoBtns.forEach(b => { b.disabled = false; });
+    if (hasDom) {
+      const undoBtns = document.querySelectorAll('[data-action="undo-score"]');
+      undoBtns.forEach(b => { b.disabled = false; });
+    }
 
     if (delta > 0) {
       animateScoreBump(fighter);
@@ -2215,8 +2789,8 @@
     pushScoreSnapshot(`senshu-${fighter}`);
     s.senshu = s.senshu === fighter ? '' : fighter;
     persistSessionSnapshot();
-    const btnAka = document.querySelector('[data-action="toggle-senshu"][data-fighter="aka"]');
-    const btnAo = document.querySelector('[data-action="toggle-senshu"][data-fighter="ao"]');
+    const btnAka = hasDom ? document.querySelector('[data-action="toggle-senshu"][data-fighter="aka"]') : null;
+    const btnAo = hasDom ? document.querySelector('[data-action="toggle-senshu"][data-fighter="ao"]') : null;
     if (btnAka && btnAo) {
       btnAka.classList.toggle('active', s.senshu === 'aka');
       btnAo.classList.toggle('active', s.senshu === 'ao');
@@ -2224,8 +2798,10 @@
     } else {
       render();
     }
-    const undoBtns = document.querySelectorAll('[data-action="undo-score"]');
-    undoBtns.forEach(b => { b.disabled = false; });
+    if (hasDom) {
+      const undoBtns = document.querySelectorAll('[data-action="undo-score"]');
+      undoBtns.forEach(b => { b.disabled = false; });
+    }
   }
 
   function cyclePenalty(fighter) {
@@ -2237,7 +2813,7 @@
       s.penaltyAka = ((s.penaltyAka || 0) + 1) % PENALTY_LEVELS.length;
     }
     persistSessionSnapshot();
-    const btn = document.querySelector(`[data-action="cycle-penalty"][data-fighter="${fighter}"]`);
+    const btn = hasDom ? document.querySelector(`[data-action="cycle-penalty"][data-fighter="${fighter}"]`) : null;
     if (btn) {
       const level = fighter === 'ao' ? s.penaltyAo : s.penaltyAka;
       btn.textContent = PENALTY_LEVELS[level] || 'Falta';
@@ -2246,35 +2822,56 @@
     } else {
       render();
     }
-    const undoBtns = document.querySelectorAll('[data-action="undo-score"]');
-    undoBtns.forEach(b => { b.disabled = false; });
+    if (hasDom) {
+      const undoBtns = document.querySelectorAll('[data-action="undo-score"]');
+      undoBtns.forEach(b => { b.disabled = false; });
+    }
   }
 
   function tick() {
     const s = state.session;
-    if (!s.running) return;
-    const now = Date.now();
+    if (!s || !s.running) return;
+    const useMono = isUsingMonotonicDeadline(s);
+    const currentNow = useMono ? monoNow() : wallNow();
+    const prevRem = typeof s.remainingMs === 'number' ? s.remainingMs : s.durationMs;
     let guard = 0;
     let advancedCount = 0;
 
-    while (s.running && now >= s.endAt && guard < 150) {
-      advancePhase(s.endAt, true, false);
+    while (s.running && currentNow >= getSessionDeadline(s) && guard < 150) {
+      const bWall = s.endAt;
+      const bMono = useMono ? s.monoEndAt : undefined;
+      advancePhase(bWall, true, false, bMono);
       guard += 1;
       advancedCount += 1;
     }
-    if (guard === 150) {
+    if (guard === 150 && s.running) {
       finishSession();
       return;
     }
-    if (advancedCount > 0 && s.running) {
+    if (!s.running) return;
+
+    const newRem = Math.max(0, getSessionDeadline(s) - currentNow);
+    // Keep wall-clock endAt aligned for accurate persistence snapshots
+    if (useMono) {
+      s.endAt = wallNow() + newRem;
+    }
+    s.remainingMs = newRem;
+
+    if (advancedCount > 0) {
+      clearFeedbackQueue();
+      clearSessionUiTimers();
+      fastForwardStaleCues(s);
       announceCurrentPhaseAfterTransition();
       render();
       persistSessionSnapshot();
+    } else {
+      // Detect large single-phase wakeup jump (> 3000ms callback delay) and suppress expired cues
+      if (prevRem - newRem > 3000) {
+        fastForwardStaleCues(s);
+      }
+      processCues(s);
+      updateLiveUi();
     }
-    if (!s.running) return;
-    s.remainingMs = Math.max(0, s.endAt - now);
-    processCues(s);
-    updateLiveUi();
     scheduleTick();
   }
 
@@ -2301,87 +2898,49 @@
     }
   }
 
-  function advancePhase(boundaryAt, silent = false, isSkip = false) {
+  function advancePhase(boundaryAt, silent = false, isSkip = false, boundaryMonoAt = undefined) {
     const s = state.session;
-    recordPhaseElapsed(s, !isSkip);
-    if (s.phase === 'prep') {
-      beginWork(boundaryAt);
-      if (!silent) {
-        announceWorkStart(true);
-        render();
-      }
-      return;
-    }
-    if (s.phase === 'work') {
-      if (s.round >= s.plan.rounds) {
-        if (state.preferences.cooldownSeconds > 0) {
-          s.phase = 'cooldown';
-          s.phaseElapsedRecorded = false;
-          s.durationMs = state.preferences.cooldownSeconds * 1000;
-          s.remainingMs = s.durationMs;
-          s.phaseStartedAt = boundaryAt;
-          s.endAt = boundaryAt + s.durationMs;
-          s.cueFlags = { countdownSecond: 4 };
-          if (!silent) {
-            playCue('rest');
-            later(() => say('Enfriamiento. Respirá profundo', true), 320);
-            render();
-          }
-          return;
-        }
-        finishSession();
-        return;
-      }
-      if (s.plan.restMs === 0) {
-        s.round += 1;
-        beginWork(boundaryAt);
-        if (!silent) announceWorkStart(true);
-      } else {
-        s.phase = 'rest';
-        s.phaseElapsedRecorded = false;
-        s.durationMs = s.plan.restMs;
-        s.remainingMs = s.durationMs;
-        s.phaseStartedAt = boundaryAt;
-        s.endAt = boundaryAt + s.durationMs;
-        s.cueFlags = { countdownSecond: 4 };
-        if (!silent) {
-          playCue('rest');
-          later(() => say('Descanso', true), 320);
-        }
-      }
-      if (!silent) render();
-      return;
-    }
-    if (s.phase === 'rest') {
-      s.round += 1;
-      beginWork(boundaryAt);
-      if (!silent) {
-        announceWorkStart(true);
-        render();
-      }
-      return;
-    }
-    if (s.phase === 'cooldown') {
+    if (!s || s.completed) return;
+    const useMono = boundaryMonoAt !== undefined
+      ? true
+      : isUsingMonotonicDeadline(s);
+    const resolvedMono = boundaryMonoAt !== undefined
+      ? boundaryMonoAt
+      : (useMono ? s.monoEndAt : 0);
+
+    const res = stepSessionPhase(s, state.preferences, {
+      boundaryWall: boundaryAt !== undefined ? boundaryAt : wallNow(),
+      boundaryMono: resolvedMono,
+      useMono,
+      isSkip
+    });
+
+    if (!res.transitioned) return;
+    if (res.finished) {
       finishSession();
+      return;
+    }
+
+    if (!silent) {
+      clearSessionUiTimers();
+      if (res.toPhase === 'work') {
+        announceWorkStart(true);
+      } else if (res.toPhase === 'rest') {
+        playCue('rest');
+        later(() => say('Descanso', true), 320);
+      } else if (res.toPhase === 'cooldown') {
+        playCue('rest');
+        later(() => say('Enfriamiento. Respirá profundo', true), 320);
+      }
+      render();
     }
   }
 
-  function beginWork(boundaryAt) {
+  function beginWork(boundaryAt, boundaryMonoAt = undefined) {
     const s = state.session;
-    const workMs = s.plan.workMs || s.plan.durationMs;
-    s.phase = 'work';
-    s.phaseElapsedRecorded = false;
-    s.durationMs = workMs;
-    s.remainingMs = workMs;
-    s.phaseStartedAt = boundaryAt;
-    s.endAt = boundaryAt + workMs;
-    s.lastSignalText = '';
-    s.cueFlags = {};
-    if (s.plan.mode === 'random') {
-      s.alertIndex = 0;
-      s.alertsFired = 0;
-      s.alertSchedule = createRandomSchedule(workMs, s.plan.alerts);
-    }
+    const useMono = boundaryMonoAt !== undefined ? true : isUsingMonotonicDeadline(s);
+    const resolvedMono = boundaryMonoAt !== undefined ? boundaryMonoAt : (useMono ? monoNow() : 0);
+    applyWorkPhaseState(s, boundaryAt !== undefined ? boundaryAt : wallNow(), resolvedMono, useMono, createRandomSchedule);
   }
 
   function announceWorkStart(withCue) {
@@ -2397,6 +2956,7 @@
   }
 
   function processCues(s) {
+    if (!s.cueFlags) s.cueFlags = {};
     const remainingSeconds = Math.ceil(s.remainingMs / 1000);
     if (s.phase === 'prep' || s.phase === 'rest' || s.phase === 'cooldown') {
       if (remainingSeconds > 0 && remainingSeconds <= 3 && remainingSeconds !== s.cueFlags.countdownSecond) {
@@ -2407,11 +2967,11 @@
     }
     if (s.phase !== 'work') return;
     const elapsed = s.durationMs - s.remainingMs;
-    if (s.plan.mode === 'random') {
+    if (s.plan.mode === 'random' && Array.isArray(s.alertSchedule)) {
       let due = 0;
       while (s.alertIndex < s.alertSchedule.length && elapsed >= s.alertSchedule[s.alertIndex]) {
         s.alertIndex += 1;
-        s.alertsFired += 1;
+        s.alertsFired = (s.alertsFired || 0) + 1;
         due += 1;
       }
       if (due) {
@@ -2434,56 +2994,67 @@
   }
 
   function notifyBackgroundCompletion(s) {
-    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') return;
-    if (!('Notification' in window) || Notification.permission !== 'granted') return;
-    const body = `${modeLabel(s.plan.mode)} finalizado (${formatDuration(s.plan.durationMs)}).`;
-    if ('serviceWorker' in navigator) {
+    if (!hasDom || document.visibilityState !== 'hidden') return;
+    if (!('Notification' in rootGlobal) || Notification.permission !== 'granted') return;
+    const totalDur = getSessionTotalDuration(s);
+    const body = `${modeLabel(s.plan.mode)} finalizado (${formatDuration(totalDur)}).`;
+    const options = {
+      body,
+      icon: 'icon.svg',
+      badge: 'icon.svg',
+      tag: 'timer-round-complete'
+    };
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker) {
       navigator.serviceWorker.ready.then(reg => {
-        if (reg && reg.showNotification) {
-          reg.showNotification('¡Sesión completada! · Timer Round', {
-            body,
-            icon: 'icon.svg',
-            badge: 'icon.svg',
-            tag: 'timer-round-complete'
-          }).catch(() => {});
+        if (reg && typeof reg.showNotification === 'function') {
+          return reg.showNotification('¡Sesión completada! · Timer Round', options);
         }
-      }).catch(() => {});
+      }).catch(() => {
+        try { new Notification('¡Sesión completada! · Timer Round', options); } catch (_) {}
+      });
+    } else {
+      try { new Notification('¡Sesión completada! · Timer Round', options); } catch (_) {}
     }
   }
 
   function finishSession() {
     const s = state.session;
-    if (s.completed) return;
+    if (!s || s.completed) return;
     s.completed = true;
     s.running = false;
     s.paused = false;
+    s.monoEndAt = 0;
     recordPhaseElapsed(s, true);
-    const cooldownMs = (state.preferences.cooldownSeconds || 0) * 1000;
+    const cooldownMs = s.phase === 'cooldown'
+      ? s.durationMs
+      : ((state.preferences.cooldownSeconds || 0) * 1000);
     const plannedTotal = Math.max(1000, s.plan.durationMs + cooldownMs + (s.timeAdjustedMs || 0));
     s.effectiveDurationMs = (s.elapsedMs && s.elapsedMs > 0) ? s.elapsedMs : plannedTotal;
     s.phase = 'finished';
     s.remainingMs = 0;
     stopTick();
-    clearTimeout(alertFlashTimer);
-    state.ui.alertFlash = false;
-    state.ui.lastCallout = '';
+    clearFeedbackQueue();
+    clearSessionUiTimers();
     releaseWakeLock();
-    try { sessionStorage.removeItem(SESSION_RECOVERY_KEY); } catch (_) {}
+    clearSessionSnapshotStorage();
     saveCompletedSession(s);
     render();
     playCue('finish');
     later(() => say('Entrenamiento completado. Gran trabajo.', true), 900);
     notifyBackgroundCompletion(s);
+    flushPendingSwUpdateToast();
   }
 
   function saveCompletedSession(s) {
     const totalMs = getSessionTotalDuration(s);
     const cooldownMs = (state.preferences.cooldownSeconds || 0) * 1000;
-    const plannedMs = Math.max(1000, s.plan.durationMs + cooldownMs + (s.timeAdjustedMs || 0));
+    const plannedMs = (s.effectiveDurationMs && s.effectiveDurationMs > 0)
+      ? s.effectiveDurationMs
+      : Math.max(1000, s.plan.durationMs + cooldownMs + (s.timeAdjustedMs || 0));
     const kcal = calculateKcal(s.plan.mode, totalMs, state.preferences.userWeightKg);
     state.history.unshift({
-      id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-      completedAt: new Date().toISOString(),
+      id: `${wallNow()}-${Math.random().toString(16).slice(2)}`,
+      completedAt: new Date(wallNow()).toISOString(),
       mode: s.plan.mode,
       durationMs: totalMs,
       plannedDurationMs: plannedMs,
@@ -2497,7 +3068,7 @@
   }
 
   function addCustomCallout(explicitText) {
-    const input = document.getElementById('customCalloutInput');
+    const input = hasDom ? document.getElementById('customCalloutInput') : null;
     const text = String(explicitText || (input ? input.value : state.ui.customCalloutDraft) || '').trim().slice(0, 34);
     if (!text) return;
     const list = sanitizeCustomCallouts([...(state.settings.random.customCallouts || []), text]);
@@ -2518,7 +3089,8 @@
   }
 
   function buildShareableUrl() {
-    const url = new URL(window.location.href);
+    const href = (typeof location !== 'undefined' && location.href) ? location.href : 'https://timer-round.local/';
+    const url = new URL(href);
     url.search = '';
     const mode = state.activeMode;
     url.searchParams.set('mode', mode);
@@ -2601,7 +3173,7 @@
   }
 
   function saveCurrentRoutine() {
-    const input = document.getElementById('routineNameInput');
+    const input = hasDom ? document.getElementById('routineNameInput') : null;
     const rawName = (input ? input.value : state.ui.routineNameDraft).trim();
     const mode = state.activeMode;
     const defaultName = `${modeLabel(mode)} (${formatDuration(getPlan(mode).durationMs)})`;
@@ -2790,12 +3362,14 @@
 
   function togglePocketMode(forced) {
     state.ui.pocketMode = typeof forced === 'boolean' ? forced : !state.ui.pocketMode;
-    const shell = document.querySelector('.app-shell');
-    if (shell) shell.classList.toggle('pocket-mode', state.ui.pocketMode);
-    const pocketBtn = document.querySelector('[data-action="toggle-pocket"]');
-    if (pocketBtn) {
-      pocketBtn.classList.toggle('active-icon', state.ui.pocketMode);
-      pocketBtn.setAttribute('aria-pressed', String(state.ui.pocketMode));
+    if (hasDom) {
+      const shell = document.querySelector('.app-shell');
+      if (shell) shell.classList.toggle('pocket-mode', state.ui.pocketMode);
+      const pocketBtn = document.querySelector('[data-action="toggle-pocket"]');
+      if (pocketBtn) {
+        pocketBtn.classList.toggle('active-icon', state.ui.pocketMode);
+        pocketBtn.setAttribute('aria-pressed', String(state.ui.pocketMode));
+      }
     }
     showToast(state.ui.pocketMode ? 'Modo Bolsillo (OLED) activo · Tocá la pantalla o presioná P para salir' : 'Modo Bolsillo desactivado');
   }
@@ -2803,7 +3377,7 @@
   function prepareAudio() {
     if (!state.preferences.sound) return null;
     try {
-      const AudioCtor = window.AudioContext || window.webkitAudioContext;
+      const AudioCtor = rootGlobal.AudioContext || rootGlobal.webkitAudioContext;
       if (!AudioCtor) return null;
       if (!audioContext || audioContext.state === 'closed') {
         audioContext = new AudioCtor();
@@ -2811,16 +3385,23 @@
       }
       if (!audioContext.onstatechange) {
         audioContext.onstatechange = () => {
-          if (audioContext && (audioContext.state === 'suspended' || audioContext.state === 'interrupted')) {
+          if (!audioContext) return;
+          if (audioContext.state === 'running') {
+            audioUnlocked = true;
+          } else if (audioContext.state === 'suspended' || audioContext.state === 'interrupted') {
             const s = state.session;
-            if (s && (s.running || s.paused)) {
+            if (s && s.running && state.preferences.sound && (!hasDom || document.visibilityState === 'visible')) {
               audioContext.resume().catch(() => {});
             }
           }
         };
       }
       if (audioContext.state === 'suspended' || audioContext.state === 'interrupted') {
-        audioContext.resume().catch(() => {});
+        audioContext.resume().then(() => {
+          if (audioContext && audioContext.state === 'running') {
+            audioUnlocked = true;
+          }
+        }).catch(() => {});
       }
       if (!audioUnlocked) {
         try {
@@ -2842,17 +3423,20 @@
 
   function playTone(frequency, duration = 0.16, type = 'triangle', gainMultiplier = 1) {
     if (!state.preferences.sound || !state.preferences.volume) return;
+    if (!Number.isFinite(frequency) || frequency <= 0 || !Number.isFinite(duration) || duration <= 0) return;
     const ctx = prepareAudio();
     if (!ctx) return;
 
+    const capturedFeedbackEpoch = feedbackEpoch;
     const executeTone = () => {
+      if (capturedFeedbackEpoch !== feedbackEpoch || !state.preferences.sound || !state.preferences.volume) return;
       try {
         const now = ctx.currentTime;
         const oscillator = ctx.createOscillator();
         const gainNode = ctx.createGain();
 
         const userVol = Math.max(0, Math.min(100, state.preferences.volume)) / 100;
-        const peakVolume = Math.max(0.02, userVol * 0.85 * gainMultiplier);
+        const peakVolume = Math.min(1, Math.max(0.02, userVol * 0.85 * gainMultiplier));
 
         oscillator.type = type;
         oscillator.frequency.setValueAtTime(frequency, now);
@@ -2884,9 +3468,12 @@
 
     if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
       ctx.resume().then(() => {
-        if (ctx.state === 'running') executeTone();
+        if (ctx === audioContext && ctx.state === 'running') {
+          audioUnlocked = true;
+          executeTone();
+        }
       }).catch(() => {});
-    } else {
+    } else if (ctx.state === 'running') {
       executeTone();
     }
   }
@@ -2917,87 +3504,236 @@
   }
 
   function vibrate(pattern) {
-    if (state.preferences.vibration && 'vibrate' in navigator) {
+    if (state.preferences.vibration && typeof navigator !== 'undefined' && 'vibrate' in navigator) {
       try { navigator.vibrate(pattern); } catch (_) {}
     }
   }
 
-  function say(text, interrupt = false) {
-    if (!state.preferences.voice || !('speechSynthesis' in window)) return;
+  function resolvePreferredSpanishVoice() {
+    if (!('speechSynthesis' in rootGlobal) || !rootGlobal.speechSynthesis) return null;
     try {
-      if (interrupt && window.speechSynthesis.speaking) {
-        window.speechSynthesis.cancel();
+      const voices = (rootGlobal.speechSynthesis.getVoices && rootGlobal.speechSynthesis.getVoices()) || [];
+      if (!voices.length) return preferredSpanishVoice;
+      preferredSpanishVoice = voices.find(v => v.lang === 'es-AR')
+        || voices.find(v => v.lang && v.lang.toLowerCase().startsWith('es'))
+        || voices.find(v => /spanish|español/i.test(v.name || ''))
+        || null;
+      return preferredSpanishVoice;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function ensureSpeechVoicesBound() {
+    if (voicesListenerBound || !('speechSynthesis' in rootGlobal) || !rootGlobal.speechSynthesis) return;
+    voicesListenerBound = true;
+    resolvePreferredSpanishVoice();
+    try {
+      if (typeof rootGlobal.speechSynthesis.addEventListener === 'function') {
+        rootGlobal.speechSynthesis.addEventListener('voiceschanged', resolvePreferredSpanishVoice);
+      } else if ('onvoiceschanged' in rootGlobal.speechSynthesis) {
+        rootGlobal.speechSynthesis.onvoiceschanged = resolvePreferredSpanishVoice;
       }
-      const spokenText = formatSpeechText(text);
+    } catch (_) {}
+  }
+
+  function primeSpeechForSession() {
+    if (speechUnlocked || !state.preferences.voice || !('speechSynthesis' in rootGlobal) || !rootGlobal.speechSynthesis) return;
+    if (typeof SpeechSynthesisUtterance !== 'function') return;
+    try {
+      ensureSpeechVoicesBound();
+      const synth = rootGlobal.speechSynthesis;
+      if (synth.paused) synth.resume();
+      if (!synth.speaking && !synth.pending) {
+        const silent = new SpeechSynthesisUtterance('');
+        silent.volume = 0;
+        silent.rate = 2;
+        silent.onend = () => { speechUnlocked = true; };
+        silent.onerror = () => { speechUnlocked = true; };
+        synth.speak(silent);
+      }
+      speechUnlocked = true;
+    } catch (_) {}
+  }
+
+  function say(text, interrupt = false) {
+    if (!state.preferences.voice || !('speechSynthesis' in rootGlobal) || !rootGlobal.speechSynthesis) return;
+    if (typeof SpeechSynthesisUtterance !== 'function') return;
+    const rawText = String(text || '').trim();
+    if (!rawText) return;
+
+    try {
+      ensureSpeechVoicesBound();
+      const synth = rootGlobal.speechSynthesis;
+      const now = monoNow();
+      const spokenText = formatSpeechText(rawText);
+
+      // Suppress duplicate identical announcement fired within 400ms
+      if (spokenText === lastSpokenMessage && (now - lastSpokenTimestamp) < 400 && (synth.speaking || synth.pending)) {
+        return;
+      }
+
+      if (synth.paused) {
+        try { synth.resume(); } catch (_) {}
+      }
+
+      const isStuck = (synth.speaking || synth.pending)
+        && activeUtteranceStartedAt > 0
+        && (now - activeUtteranceStartedAt) > 8000;
+
+      if (isStuck || ((interrupt || synth.pending) && (synth.speaking || synth.pending))) {
+        try { synth.cancel(); } catch (_) {}
+        activeUtterance = null;
+        activeUtteranceStartedAt = 0;
+      }
+
+      const capturedFeedbackEpoch = feedbackEpoch;
       const utterance = new SpeechSynthesisUtterance(spokenText);
-      const voices = (window.speechSynthesis.getVoices && window.speechSynthesis.getVoices()) || [];
-      const spanishVoice = voices.find(v => v.lang === 'es-AR')
-        || voices.find(v => v.lang && v.lang.startsWith('es'))
-        || voices.find(v => /spanish|español/i.test(v.name));
+      const spanishVoice = preferredSpanishVoice || resolvePreferredSpanishVoice();
       if (spanishVoice) {
         utterance.voice = spanishVoice;
-        utterance.lang = spanishVoice.lang;
+        utterance.lang = spanishVoice.lang || 'es';
       } else {
         utterance.lang = 'es';
       }
       utterance.rate = 1.15;
       utterance.pitch = 1.0;
-      window.speechSynthesis.speak(utterance);
-    } catch (_) {}
+
+      // Retain strong reference to prevent mobile GC prematurely truncating speech
+      activeUtterance = utterance;
+      activeUtteranceStartedAt = now;
+      lastSpokenMessage = spokenText;
+      lastSpokenTimestamp = now;
+      speechUnlocked = true;
+
+      utterance.onstart = () => {
+        if (capturedFeedbackEpoch !== feedbackEpoch || !state.preferences.voice) {
+          try { synth.cancel(); } catch (_) {}
+          return;
+        }
+        activeUtteranceStartedAt = monoNow();
+      };
+      utterance.onend = () => {
+        if (activeUtterance === utterance) {
+          activeUtterance = null;
+          activeUtteranceStartedAt = 0;
+        }
+      };
+      utterance.onerror = () => {
+        if (activeUtterance === utterance) {
+          activeUtterance = null;
+          activeUtteranceStartedAt = 0;
+        }
+      };
+
+      synth.speak(utterance);
+    } catch (_) {
+      activeUtterance = null;
+      activeUtteranceStartedAt = 0;
+    }
   }
 
-  function clearFeedbackQueue() {
-    feedbackTimers.forEach(timer => clearTimeout(timer));
-    feedbackTimers.clear();
+  function stopActiveOscillators() {
     activeOscillators.forEach(oscillator => {
       try {
+        oscillator.onended = null;
         oscillator.stop();
         oscillator.disconnect();
       } catch (_) {}
     });
     activeOscillators.clear();
-    if ('speechSynthesis' in window) {
-      try { window.speechSynthesis.cancel(); } catch (_) {}
+  }
+
+  function cancelSpeech() {
+    activeUtterance = null;
+    activeUtteranceStartedAt = 0;
+    lastSpokenMessage = '';
+    lastSpokenTimestamp = -Infinity;
+    if ('speechSynthesis' in rootGlobal && rootGlobal.speechSynthesis) {
+      try { rootGlobal.speechSynthesis.cancel(); } catch (_) {}
     }
   }
 
+  function clearFeedbackQueue() {
+    feedbackEpoch += 1;
+    feedbackTimers.forEach(timer => clearTimeout(timer));
+    feedbackTimers.clear();
+    stopActiveOscillators();
+    cancelSpeech();
+  }
+
   function later(callback, delay) {
+    const capturedFeedbackEpoch = feedbackEpoch;
+    const capturedSessionId = state.session && state.session.sessionId;
     const timer = setTimeout(() => {
       feedbackTimers.delete(timer);
+      if (capturedFeedbackEpoch !== feedbackEpoch) return;
+      if (capturedSessionId !== undefined && state.session && state.session.sessionId !== capturedSessionId) return;
       callback();
     }, delay);
     feedbackTimers.add(timer);
+    return timer;
   }
 
   async function acquireWakeLock() {
     try {
-      if (!('wakeLock' in navigator) || wakeLock) return;
-      wakeLock = await navigator.wakeLock.request('screen');
-      wakeLock.addEventListener('release', () => { wakeLock = null; });
-    } catch (_) {}
+      if (typeof navigator === 'undefined' || !('wakeLock' in navigator) || !navigator.wakeLock) return;
+      if (!state.session || !state.session.running) return;
+      if (hasDom && document.visibilityState !== 'visible') return;
+      if ((wakeLock && !wakeLock.released) || wakeLockRequestPending) return;
+
+      wakeLockRequestPending = true;
+      const sentinel = await navigator.wakeLock.request('screen');
+      wakeLockRequestPending = false;
+
+      if (!state.session || !state.session.running || (hasDom && document.visibilityState !== 'visible')) {
+        sentinel.release().catch(() => {});
+        return;
+      }
+
+      wakeLock = sentinel;
+      sentinel.addEventListener('release', () => {
+        if (wakeLock === sentinel) {
+          wakeLock = null;
+          if (state.session && state.session.running && (!hasDom || document.visibilityState === 'visible')) {
+            acquireWakeLock();
+          }
+        }
+      }, { once: true });
+    } catch (_) {
+      wakeLockRequestPending = false;
+    }
   }
 
   function releaseWakeLock() {
     if (!wakeLock) return;
     const current = wakeLock;
     wakeLock = null;
-    current.release().catch(() => {});
+    try {
+      const res = current.release();
+      if (res && typeof res.catch === 'function') res.catch(() => {});
+    } catch (_) {}
   }
 
   function showToast(message, kind = 'success') {
     clearTimeout(toastTimer);
     state.ui.toast = { visible: true, message, kind };
-    const toast = document.getElementById('toast');
-    const text = document.getElementById('toastText');
-    if (toast && text) {
-      text.textContent = message;
-      toast.classList.toggle('warning', kind === 'warning');
-      toast.classList.add('visible');
+    if (hasDom) {
+      const toast = document.getElementById('toast');
+      const text = document.getElementById('toastText');
+      if (toast && text) {
+        text.textContent = message;
+        toast.classList.toggle('warning', kind === 'warning');
+        toast.classList.add('visible');
+      }
     }
     toastTimer = setTimeout(() => {
+      toastTimer = 0;
       state.ui.toast.visible = false;
-      const currentToast = document.getElementById('toast');
-      if (currentToast) currentToast.classList.remove('visible');
+      if (hasDom) {
+        const currentToast = document.getElementById('toast');
+        if (currentToast) currentToast.classList.remove('visible');
+      }
     }, 2800);
   }
 
@@ -3026,8 +3762,13 @@
       } else {
         debouncedPersist(200);
       }
-      const label = document.getElementById('volumeValue');
-      if (label && key === 'volume') label.textContent = `${state.preferences.volume}%`;
+      if (state.session && (state.session.running || state.session.paused) && key === 'cooldownSeconds') {
+        persistSessionSnapshot();
+      }
+      if (hasDom) {
+        const label = document.getElementById('volumeValue');
+        if (label && key === 'volume') label.textContent = `${state.preferences.volume}%`;
+      }
       if (shouldRender) render();
       return;
     }
@@ -3068,6 +3809,19 @@
   function togglePreference(preference) {
     if (!(preference in state.preferences)) return;
     state.preferences[preference] = !state.preferences[preference];
+    if (preference === 'sound') {
+      if (state.preferences.sound) {
+        prepareAudio();
+      } else {
+        stopActiveOscillators();
+      }
+    } else if (preference === 'voice') {
+      if (!state.preferences.voice) {
+        cancelSpeech();
+      }
+    } else if (preference === 'vibration' && !state.preferences.vibration && typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+      try { navigator.vibrate(0); } catch (_) {}
+    }
     persist();
     render();
   }
@@ -3383,6 +4137,7 @@
   }
 
   function onAppChange(event) {
+    if (!event.target) return;
     if (event.target.id === 'importHistoryInput') {
       const file = event.target.files && event.target.files[0];
       importHistoryFile(file);
@@ -3395,7 +4150,7 @@
       event.target.value = '';
       return;
     }
-    if (event.target.matches('[data-field]')) {
+    if (typeof event.target.matches === 'function' && event.target.matches('[data-field]')) {
       const field = event.target.dataset.field;
       updateSetting(field, event.target.value, false, true);
       const [group, key] = field.split('.');
@@ -3409,23 +4164,32 @@
   }
 
   function onAppInput(event) {
+    if (!event.target) return;
     if (event.target.id === 'historySearchInput') {
       state.ui.historySearchQuery = event.target.value;
       const historyList = document.querySelector('.history-list');
+      const historyStats = document.querySelector('.history-stats');
+      const weeklyChartNode = document.querySelector('.weekly-chart');
+      const filter = state.ui.historyFilter;
+      const q = state.ui.historySearchQuery.trim().toLowerCase();
+      const filtered = state.history.filter(item => {
+        if (filter !== 'all' && item.mode !== filter) return false;
+        if (!q) return true;
+        const modeTxt = modeLabel(item.mode).toLowerCase();
+        const dateTxt = new Date(item.completedAt).toLocaleDateString('es-AR').toLowerCase();
+        const scoreTxt = `aka ${item.score} ao ${item.scoreAo}`.toLowerCase();
+        return modeTxt.includes(q) || dateTxt.includes(q) || scoreTxt.includes(q);
+      });
       if (historyList) {
-        const filter = state.ui.historyFilter;
-        const q = state.ui.historySearchQuery.trim().toLowerCase();
-        const filtered = state.history.filter(item => {
-          if (filter !== 'all' && item.mode !== filter) return false;
-          if (!q) return true;
-          const modeTxt = modeLabel(item.mode).toLowerCase();
-          const dateTxt = new Date(item.completedAt).toLocaleDateString('es-AR').toLowerCase();
-          const scoreTxt = `aka ${item.score} ao ${item.scoreAo}`.toLowerCase();
-          return modeTxt.includes(q) || dateTxt.includes(q) || scoreTxt.includes(q);
-        });
         historyList.innerHTML = filtered.length
           ? filtered.map(renderHistoryItem).join('')
           : `<p class="empty-history">${state.history.length ? 'No se encontraron sesiones que coincidan con la búsqueda.' : 'No hay sesiones registradas todavía.'}</p>`;
+      }
+      if (historyStats) {
+        historyStats.innerHTML = buildHistoryStatsInner(filtered);
+      }
+      if (weeklyChartNode) {
+        weeklyChartNode.innerHTML = buildWeeklyChartInner(filtered);
       }
       return;
     }
@@ -3437,27 +4201,28 @@
       state.ui.customCalloutDraft = event.target.value;
       return;
     }
-    if (event.target.dataset.field === 'preferences.volume') {
+    if (event.target.dataset && event.target.dataset.field === 'preferences.volume') {
       const range = FIELD_RANGES['preferences.volume'];
       const val = number(event.target.value, range[0], range[1], state.preferences.volume);
       state.preferences.volume = val;
       const label = document.getElementById('volumeValue');
       if (label) label.textContent = `${val}%`;
       debouncedPersist(200);
-    } else if (event.target.dataset.field === 'preferences.userWeightKg') {
+    } else if (event.target.dataset && event.target.dataset.field === 'preferences.userWeightKg') {
       const range = FIELD_RANGES['preferences.userWeightKg'];
       const val = number(event.target.value, range[0], range[1], state.preferences.userWeightKg || 70);
       state.preferences.userWeightKg = val;
       const label = document.getElementById('weightValue');
       if (label) label.textContent = `${val} kg`;
       debouncedPersist(200);
-    } else if (event.target.matches('input[data-field]')) {
+    } else if (typeof event.target.matches === 'function' && event.target.matches('input[data-field]')) {
       if (event.target.value === '') return;
       updateSetting(event.target.dataset.field, event.target.value, false, false);
     }
   }
 
   function onAppKeydown(event) {
+    if (!event.target || typeof event.target.matches !== 'function') return;
     if (event.target.matches('.timer-core') && (event.key === 'Enter' || event.key === ' ')) {
       event.preventDefault();
       event.stopPropagation();
@@ -3509,19 +4274,59 @@
     targetApp.addEventListener('keydown', onAppKeydown);
   }
 
+  function handleVisibilityChange() {
+    if (!hasDom) return;
+    if (document.visibilityState === 'hidden') {
+      hiddenClockAnchor = { wallAt: wallNow(), monoAt: monoNow() };
+      if (state.session.running || state.session.paused) {
+        persistSessionSnapshot();
+      }
+      if (state.session.running) {
+        scheduleTick();
+      }
+      return;
+    }
+
+    if (document.visibilityState === 'visible') {
+      if (hiddenClockAnchor && state.session.running && isUsingMonotonicDeadline(state.session)) {
+        const wallDelta = wallNow() - hiddenClockAnchor.wallAt;
+        const monoDelta = monoNow() - hiddenClockAnchor.monoAt;
+        // Reconcile if OS kernel suspended performance.now() during deep mobile sleep
+        if (wallDelta > 0 && (wallDelta - monoDelta) > 1500) {
+          const missedSleepMs = wallDelta - monoDelta;
+          state.session.monoEndAt -= missedSleepMs;
+          if (typeof state.session.monoStartedAt === 'number') {
+            state.session.monoStartedAt -= missedSleepMs;
+          }
+        }
+      }
+      hiddenClockAnchor = null;
+
+      if (state.session.running) {
+        acquireWakeLock();
+        if (audioContext && (audioContext.state === 'suspended' || audioContext.state === 'interrupted') && state.preferences.sound) {
+          audioContext.resume().catch(() => {});
+        }
+        tick();
+      }
+    }
+  }
+
   function bindGlobalListeners() {
-    if (globalListenersBound) return;
+    if (globalListenersBound || typeof window === 'undefined') return;
     globalListenersBound = true;
 
+    ensureSpeechVoicesBound();
+
+    // Persistent lightweight gesture recovery: re-unlocks iOS AudioContext after lock-screen / call interruptions
     const unlockEvents = ['pointerdown', 'touchstart', 'keydown', 'click'];
-    const unlockAudio = () => {
-      const ctx = prepareAudio();
-      if (ctx && ctx.state === 'running') {
-        unlockEvents.forEach(type => window.removeEventListener(type, unlockAudio, { passive: true }));
+    const unlockAudioOnGesture = () => {
+      if (state.preferences.sound && (!audioContext || audioContext.state !== 'running' || !audioUnlocked)) {
+        prepareAudio();
       }
     };
     unlockEvents.forEach(eventType => {
-      window.addEventListener(eventType, unlockAudio, { passive: true });
+      window.addEventListener(eventType, unlockAudioOnGesture, { passive: true });
     });
 
     window.addEventListener('keydown', event => {
@@ -3575,23 +4380,15 @@
       }
     });
 
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden' && (state.session.running || state.session.paused)) {
-        persistSessionSnapshot();
-      }
-      if (document.visibilityState === 'visible' && state.session.running) {
-        acquireWakeLock();
-        if (audioContext && (audioContext.state === 'suspended' || audioContext.state === 'interrupted')) {
-          audioContext.resume().catch(() => {});
-        }
-        tick();
-      }
-    });
+    if (hasDom) {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     window.addEventListener('pagehide', () => {
       if (state.session.running || state.session.paused) {
         persistSessionSnapshot();
       }
+      releaseWakeLock();
     });
 
     window.addEventListener('online', render);
@@ -3601,13 +4398,13 @@
     });
     window.addEventListener('beforeinstallprompt', event => {
       event.preventDefault();
-      window.deferredInstallPrompt = event;
+      rootGlobal.deferredInstallPrompt = event;
       state.ui.installAvailable = true;
       render();
     });
     window.addEventListener('appinstalled', () => {
       state.ui.installAvailable = false;
-      window.deferredInstallPrompt = null;
+      rootGlobal.deferredInstallPrompt = null;
       render();
       showToast('Timer Round se instaló correctamente.');
     });
@@ -3615,15 +4412,25 @@
       showToast('Ocurrió un problema inesperado. Probá recargar la app.', 'warning');
     });
 
-    if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof location !== 'undefined' && location.protocol !== 'file:') {
       window.addEventListener('load', () => {
         navigator.serviceWorker.register('./sw.js').then(registration => {
+          const notifyUpdateSafely = () => {
+            if (state.session && (state.session.running || state.session.paused)) {
+              pendingSwUpdateToast = true;
+            } else {
+              showToast('Hay una actualización disponible al recargar.');
+            }
+          };
+          if (registration.waiting && navigator.serviceWorker.controller) {
+            notifyUpdateSafely();
+          }
           registration.addEventListener('updatefound', () => {
             const worker = registration.installing;
             if (worker) {
               worker.addEventListener('statechange', () => {
                 if (worker.state === 'installed' && navigator.serviceWorker.controller) {
-                  showToast('Hay una actualización disponible al recargar.');
+                  notifyUpdateSafely();
                 }
               });
             }
@@ -3633,21 +4440,42 @@
     }
   }
 
-  function mount(targetElement = document.getElementById('app')) {
+  function mount(targetElement = hasDom ? document.getElementById('app') : null) {
     if (!targetElement) return;
     app = targetElement;
     bindContainerListeners(app);
     bindGlobalListeners();
     render();
     if (loadedFromUrl) {
-      later(() => showToast('Configuración cargada desde el enlace compartido.'), 350);
+      setTimeout(() => showToast('Configuración cargada desde el enlace compartido.'), 350);
       loadedFromUrl = false;
     }
   }
 
-  window.TimerRound = {
+  const TimerRoundApi = {
     mount,
     getState: () => state,
+    clock: {
+      wallNow,
+      monoNow,
+      setFakeClock,
+      restoreClock,
+      getLiveRemainingMs,
+      handleVisibilityChange
+    },
+    engine: {
+      VALID_PHASE_TRANSITIONS,
+      isValidPhaseTransition,
+      stepSessionPhase,
+      projectRunningSnapshot,
+      sanitizeRecoverySnapshot,
+      fastForwardStaleCues,
+      createIdleSession,
+      readSessionSnapshot,
+      persistSessionSnapshot,
+      acceptSessionRecovery,
+      dismissSessionRecovery
+    },
     actions: {
       startOrResume,
       pauseSession,
@@ -3673,6 +4501,9 @@
       importRoutines: importRoutinesFile,
       exportHistoryCsv,
       togglePocket: togglePocketMode,
+      acquireWakeLock,
+      releaseWakeLock,
+      clearFeedbackQueue,
       advancePhase,
       tick,
       render
@@ -3681,7 +4512,9 @@
       prepareAudio,
       playTone,
       playCue,
-      say
+      say,
+      cancelSpeech,
+      stopActiveOscillators
     },
     utils: {
       CIRCUMFERENCE,
@@ -3690,6 +4523,7 @@
       progressTotalFor,
       calculateKcal,
       getSessionTotalDuration,
+      getTotalRemainingMs,
       recordPhaseElapsed,
       getCombatResultMessage,
       OFFICIAL_ROUTINES,
@@ -3723,6 +4557,11 @@
       SOUND_PACKS
     }
   };
+
+  rootGlobal.TimerRound = TimerRoundApi;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = TimerRoundApi;
+  }
 
   if (app) {
     mount(app);
